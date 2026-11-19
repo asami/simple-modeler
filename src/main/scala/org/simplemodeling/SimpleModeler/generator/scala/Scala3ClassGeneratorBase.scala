@@ -938,8 +938,9 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       _ <- println("}")
       _ <- println()
       _ <- println("private def _decode_non_empty_ordered_c[A](value: Any)(decode: Any => Consequence[A]): Consequence[cats.data.NonEmptyVector[A]] = {")
-      _ <- println("  given org.goldenport.convert.ValueReader[A] with")
+      _ <- println("  given org.goldenport.convert.ValueReader[A] with {")
       _ <- println("    def readC(value: Any): Consequence[A] = decode(value)")
+      _ <- println("  }")
       _ <- println("  summon[org.goldenport.convert.ValueReader[cats.data.NonEmptyVector[A]]].readC(value)")
       _ <- println("}")
       _ <- println()
@@ -4236,7 +4237,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
   private def _value_reader(name: String): GenM[Unit] = {
     if (is_value) {
       for {
-        _ <- println(s"given org.goldenport.convert.ValueReader[$name] with")
+        _ <- println(s"given org.goldenport.convert.ValueReader[$name] with {")
         _ <- if (is_nominal_scalar || is_powertype || _single_scalar_value_parameter.nonEmpty)
           println(s"  def readC(v: Any): Consequence[$name] = v match")
         else
@@ -4257,6 +4258,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
         } else {
           println(s"    org.goldenport.convert.ValueReader.recordReader[$name]((record: Record) => createC(record)).readC(value)")
         }
+        _ <- println("}")
       } yield ()
     } else {
       unit
@@ -4339,24 +4341,26 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       for {
         _ <- _declared_store_mapping
         _ <- println(s"""val collectionId: EntityCollectionId = EntityCollectionId("major", "minor", "${StringUtils.camelToUnderscore(name)}")""") // TODO major, minor
-        _ <- println(s"given EntityPersistentUpdate[$name] with")
+        _ <- println(s"given EntityPersistentUpdate[$name] with {")
         _ <- _declared_store_hooks(name, persistent = false)
         _ <- println(s"  def toRecord(e: $name): Record = e.toRecord()")
         _ <- println(s"  def fromRecord(r: Record): Consequence[$name] = createC(r)")
         _ <- println(s"  override def toStoreRecord(e: $name): Record = e.toDataStore()")
         _ <- println(s"  override def fromStoreRecord(r: Record): Consequence[$name] = createC(r)")
         _ <- println(s"  def collection(e: $name): EntityCollectionId = collectionId")
+        _ <- println("}")
       } yield ()
     } else if (is_entity_value_create) {
       for {
         _ <- _declared_store_mapping
         _ <- println(s"""val collectionId: EntityCollectionId = EntityCollectionId("major", "minor", "${StringUtils.camelToUnderscore(name)}")""") // TODO major, minor
-        _ <- println(s"given EntityPersistentCreate[$name] with")
+        _ <- println(s"given EntityPersistentCreate[$name] with {")
         _ <- _declared_store_hooks(name, persistent = false)
         _ <- println(s"  def id(e: $name): Option[EntityId] = e.id")
         _ <- println(s"  def collection(e: $name): EntityCollectionId = collectionId")
         _ <- println(s"  def toRecord(e: $name): Record = e.toRecord()")
         _ <- println(s"  override def toStoreRecord(e: $name): Record = e.toDataStore()")
+        _ <- println("}")
       } yield ()
     } else if (is_entity_value) {
       for {
@@ -4364,13 +4368,14 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
         _ <- _store_record_projection_metadata
         _ <- _store_record_collection_compatibility
         _ <- println(s"""val collectionId: EntityCollectionId = EntityCollectionId("major", "minor", "${StringUtils.camelToUnderscore(name)}")""") // TODO major, minor
-        _ <- println(s"given EntityPersistent[$name] with")
+        _ <- println(s"given EntityPersistent[$name] with {")
         _ <- _declared_store_hooks(name, persistent = true)
         _ <- println(s"  def id(e: $name): EntityId = e.id")
         _ <- println(s"  def toRecord(e: $name): Record = e.toRecord()")
         _ <- println(s"  def fromRecord(r: Record): Consequence[$name] = createC(r)")
         _ <- println(s"  override def toStoreRecord(e: $name): Record = e.toDataStore()")
         _ <- println(s"  override def fromStoreRecord(r: Record): Consequence[$name] = ${_from_store_record_expression("r")}")
+        _ <- println("}")
       } yield ()
     } else {
       unit
