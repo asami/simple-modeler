@@ -144,8 +144,24 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
   // protected def section_import(p: T): GenM[Unit] =
   //   p.importNames.traverse_(x => add(Output().print("import ").println(x.fullName)))
 
+  // This shape uses only a scalar builder and record reader; the broader imports
+  // and conversion helpers are needed by structured values and entities.
+  private def _is_plain_string_value: Boolean =
+    is_value && !is_entity_value && clazz.directive.isPlain && !is_nominal_scalar && !is_powertype &&
+      parameters_vector.size == 1 && parameters_vector.head.typeName == TypeName.Primitive.string &&
+      !_has_validate_method && clazz.directive.schemaAttributes.isEmpty && clazz.directive.derivedAttributes.isEmpty
+
   protected def section_import: GenM[Unit] =
-    for {
+    if (_is_plain_string_value) {
+      for {
+        _ <- println("import scala.language.strictEquality")
+        _ <- println("import cats.*")
+        _ <- println("import io.circe.Codec")
+        _ <- println("import org.goldenport.Consequence")
+        _ <- println("import org.goldenport.record.Record")
+        _ <- clazz.importNames.traverse_(x => println(s"import ${x.fullName}"))
+      } yield ()
+    } else for {
       _ <- println("import scala.language.strictEquality")
 //      _ <- println("import scala.language.dynamics")
       _ <- println("import cats.*")
@@ -346,7 +362,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       clazz.directive.schemaAttributes.exists(p => _effective_validation_constraints(p.constraints, p.typeConstraints, p.typeName).nonEmpty)
 
   protected def section_import_in_class: GenM[Unit] =
-    println(s"import ${clazz.className}.*")
+    if (_is_plain_string_value) unit else println(s"import ${clazz.className}.*")
 
   protected def section_variables: GenM[Unit] =
     for {
@@ -844,7 +860,12 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
     }
 
   protected def value_convert_methods: GenM[Unit] =
-    if (is_entity_value || is_value) {
+    if (_is_plain_string_value) {
+      for {
+        _ <- println("private def _to_external_value(v: Any): Any =")
+        _ <- println("  org.simplemodeling.model.value.ModelValueEncoder.encodeC(v).TAKE")
+      } yield ()
+    } else if (is_entity_value || is_value) {
       for {
         _ <- println("private def _to_external_value(v: Any): Any =")
         _ <- println("  org.simplemodeling.model.value.ModelValueEncoder.encodeC(v).TAKE")
@@ -2068,64 +2089,66 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       _ <- outdent
       _ <- println("}")
       _ <- println()
-      _ <- println("private def _record_get_update_set_null[A](")
-      _ <- indent
-      _ <- println("record: Record,")
-      _ <- println("keys: List[String]")
-      _ <- outdent
-      _ <- println("): Option[org.simplemodeling.model.directive.Update[A]] =")
-      _ <- indent
-      _ <- println("keys.iterator.flatMap(record.getAny).collectFirst {")
-      _ <- indent
-      _ <- println("case _: org.simplemodeling.model.directive.Update.SetNull.type => org.simplemodeling.model.directive.Update.setNull[A]")
-      _ <- outdent
-      _ <- println("}")
-      _ <- outdent
-      _ <- println()
-      _ <- println("private def _record_get_as_context_c[A](")
-      _ <- indent
-      _ <- println("record: Record,")
-      _ <- println("keys: List[String]")
-      _ <- outdent
-      _ <- println(")(using vr: org.goldenport.convert.ValueReader[A], ctx: org.goldenport.context.ExecutionContext): Consequence[Option[A]] = {")
-      _ <- indent
-      _ <- println("keys.foldLeft(Consequence.success(Option.empty[A])) { (z, key) =>")
-      _ <- indent
-      _ <- println("z.flatMap {")
-      _ <- indent
-      _ <- println("case s @ Some(_) => Consequence.success(s)")
-      _ <- println("case None => record.getAsContextC[A](key)")
-      _ <- outdent
-      _ <- println("}")
-      _ <- outdent
-      _ <- println("}")
-      _ <- outdent
-      _ <- println("}")
-      _ <- println()
-      _ <- println("private def _record_with_derived_target_aliases(")
-      _ <- indent
-      _ <- println("record: Record,")
-      _ <- println("target: String,")
-      _ <- println("keys: List[String]")
-      _ <- outdent
-      _ <- println("): Record = {")
-      _ <- indent
-      _ <- println("val current = record.getAny(target)")
-      _ <- println("val alias = keys.iterator.filterNot(_ == target).flatMap(record.getAny).nextOption()")
-      _ <- println("if (current.isEmpty && alias.isDefined) record ++ Record.dataAuto(target -> alias.get) else record")
-      _ <- outdent
-      _ <- println("}")
-      _ <- println()
-      _ <- println("private def _record_get_record(record: Record, keys: List[String]): Consequence[Option[Record]] =")
-      _ <- println("  _record_get_as_c[Record](record, keys)")
-      _ <- println()
-      _ <- _nested_reader_methods
-      _ <- println("private def _record_get_vector_as_c[A](record: Record, keys: List[String])(using vr: org.goldenport.convert.ValueReader[A]): Consequence[Option[Vector[A]]] =")
-      _ <- println("  _record_get_as_c[Vector[A]](record, keys)(using org.goldenport.convert.ValueReader.vector(vr, allowSingle = true))")
-      _ <- println()
-      _ <- println("private def _record_get_vector_as_context_c[A](record: Record, keys: List[String])(using vr: org.goldenport.convert.ValueReader[A], ctx: org.goldenport.context.ExecutionContext): Consequence[Option[Vector[A]]] =")
-      _ <- println("  _record_get_as_context_c[Vector[A]](record, keys)(using org.goldenport.convert.ValueReader.vector(vr, allowSingle = true), ctx)")
-      _ <- println()
+      _ <- if (_is_plain_string_value) unit else for {
+        _ <- println("private def _record_get_update_set_null[A](")
+        _ <- indent
+        _ <- println("record: Record,")
+        _ <- println("keys: List[String]")
+        _ <- outdent
+        _ <- println("): Option[org.simplemodeling.model.directive.Update[A]] =")
+        _ <- indent
+        _ <- println("keys.iterator.flatMap(record.getAny).collectFirst {")
+        _ <- indent
+        _ <- println("case _: org.simplemodeling.model.directive.Update.SetNull.type => org.simplemodeling.model.directive.Update.setNull[A]")
+        _ <- outdent
+        _ <- println("}")
+        _ <- outdent
+        _ <- println()
+        _ <- println("private def _record_get_as_context_c[A](")
+        _ <- indent
+        _ <- println("record: Record,")
+        _ <- println("keys: List[String]")
+        _ <- outdent
+        _ <- println(")(using vr: org.goldenport.convert.ValueReader[A], ctx: org.goldenport.context.ExecutionContext): Consequence[Option[A]] = {")
+        _ <- indent
+        _ <- println("keys.foldLeft(Consequence.success(Option.empty[A])) { (z, key) =>")
+        _ <- indent
+        _ <- println("z.flatMap {")
+        _ <- indent
+        _ <- println("case s @ Some(_) => Consequence.success(s)")
+        _ <- println("case None => record.getAsContextC[A](key)")
+        _ <- outdent
+        _ <- println("}")
+        _ <- outdent
+        _ <- println("}")
+        _ <- outdent
+        _ <- println("}")
+        _ <- println()
+        _ <- println("private def _record_with_derived_target_aliases(")
+        _ <- indent
+        _ <- println("record: Record,")
+        _ <- println("target: String,")
+        _ <- println("keys: List[String]")
+        _ <- outdent
+        _ <- println("): Record = {")
+        _ <- indent
+        _ <- println("val current = record.getAny(target)")
+        _ <- println("val alias = keys.iterator.filterNot(_ == target).flatMap(record.getAny).nextOption()")
+        _ <- println("if (current.isEmpty && alias.isDefined) record ++ Record.dataAuto(target -> alias.get) else record")
+        _ <- outdent
+        _ <- println("}")
+        _ <- println()
+        _ <- println("private def _record_get_record(record: Record, keys: List[String]): Consequence[Option[Record]] =")
+        _ <- println("  _record_get_as_c[Record](record, keys)")
+        _ <- println()
+        _ <- _nested_reader_methods
+        _ <- println("private def _record_get_vector_as_c[A](record: Record, keys: List[String])(using vr: org.goldenport.convert.ValueReader[A]): Consequence[Option[Vector[A]]] =")
+        _ <- println("  _record_get_as_c[Vector[A]](record, keys)(using org.goldenport.convert.ValueReader.vector(vr, allowSingle = true))")
+        _ <- println()
+        _ <- println("private def _record_get_vector_as_context_c[A](record: Record, keys: List[String])(using vr: org.goldenport.convert.ValueReader[A], ctx: org.goldenport.context.ExecutionContext): Consequence[Option[Vector[A]]] =")
+        _ <- println("  _record_get_as_context_c[Vector[A]](record, keys)(using org.goldenport.convert.ValueReader.vector(vr, allowSingle = true), ctx)")
+        _ <- println()
+      } yield ()
       _ <- if (_has_typed_record_collection) {
         for {
           _ <- println("private def _record_get_vector_of_record_c[A](record: Record, keys: List[String])(decode: Record => Consequence[A])(using classtag: scala.reflect.ClassTag[A]): Consequence[Option[Vector[A]]] =")
