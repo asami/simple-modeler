@@ -34,12 +34,16 @@ trait ScalaRealmTransformerBase extends ProgramRealmTransformerBase {
   val fileSuffix = "scala"
   protected val scala3_version = "3.3.8"
 
-  override def transform(model: SimpleModel): TransformResult = {
-    val scalacontext = ScalaModel.Context.fromModel(model)
-    ScalaModel.Context.withContext(scalacontext) {
-      super.transform(model)
+  protected def scala_documentation_mode: ScalaModel.DocumentationMode =
+    ScalaModel.DocumentationMode.LegacyWebHelp
+
+  override def transform(model: SimpleModel): TransformResult =
+    ScalaModel.Context.withDocumentationMode(scala_documentation_mode) {
+      val scalacontext = ScalaModel.Context.fromModel(model)
+      ScalaModel.Context.withContext(scalacontext) {
+        super.transform(model)
+      }
     }
-  }
 
   protected def make_entity_legacy(model: PModel, p: PEntity): String = {
     val aspects = Nil

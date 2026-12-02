@@ -42,7 +42,15 @@ object ScalaModel {
   final val MAX_GENERATED_NAME_LENGTH = 256
   final val MAX_GENERATED_FQN_LENGTH = 1024
 
+  /** Selects the attribute-description projection independently of authored Web help. */
+  sealed trait DocumentationMode
+  object DocumentationMode {
+    case object LegacyWebHelp extends DocumentationMode
+    case object SemanticScaladoc extends DocumentationMode
+  }
+
   abstract class Context() {
+    def documentationMode: DocumentationMode = DocumentationMode.LegacyWebHelp
     def componentNamespace: Option[String] = None
     def componentLocalId: Option[String] = None
     def componentDisplayName: Option[String] = None
@@ -110,7 +118,8 @@ object ScalaModel {
         componentNamespace = context.componentNamespace,
         componentLocalId = context.componentLocalId,
         componentDisplayName = context.componentDisplayName,
-        declaredTypeRegistry = DeclaredTypeRegistry(objects)
+        declaredTypeRegistry = DeclaredTypeRegistry(objects),
+        documentationMode = context.documentationMode
       )
     }
 
@@ -119,6 +128,12 @@ object ScalaModel {
       _context_scope.set(context :: stack)
       try body
       finally _context_scope.set(stack)
+    }
+
+    def withDocumentationMode[A](mode: DocumentationMode)(body: => A): A = {
+      val context = current
+      withContext(Default(context.componentNamespace, context.componentLocalId,
+        context.componentDisplayName, context.declaredTypeRegistry, mode))(body)
     }
 
     def withComponentIdentity[A](
@@ -132,7 +147,8 @@ object ScalaModel {
           Some(namespace),
           Some(localId),
           displayName,
-          context.declaredTypeRegistry
+          context.declaredTypeRegistry,
+          context.documentationMode
         )
       )(body)
     }
@@ -141,7 +157,8 @@ object ScalaModel {
       override val componentNamespace: Option[String] = None,
       override val componentLocalId: Option[String] = None,
       override val componentDisplayName: Option[String] = None,
-      override val declaredTypeRegistry: DeclaredTypeRegistry = DeclaredTypeRegistry.empty
+      override val declaredTypeRegistry: DeclaredTypeRegistry = DeclaredTypeRegistry.empty,
+      override val documentationMode: DocumentationMode = DocumentationMode.LegacyWebHelp
     ) extends Context() {
     }
   }
@@ -636,7 +653,8 @@ case class Parameter(
   web: WebAttribute = WebAttribute.empty,
   confidentiality: Option[String] = None,
   typeConstraints: Vector[PConstraint] = Vector.empty,
-  storeDeclaration: Option[EntityStoreDeclaration] = None
+  storeDeclaration: Option[EntityStoreDeclaration] = None,
+  documentation: Option[String] = None
 ) {
   def isRequired: Boolean = typeName.isRequired
   def titleName = name.toTitle
@@ -678,7 +696,8 @@ case class ParameterSequence(
           m.constraints,
           m.web.confidentiality,
           m.typeConstraints,
-          m.storeDeclaration
+          m.storeDeclaration,
+          m.documentation
         )
       )
       case _ => None
@@ -703,7 +722,8 @@ case class Attribute(
   constraints: Vector[PConstraint] = Vector.empty,
   confidentiality: Option[String] = None,
   typeConstraints: Vector[PConstraint] = Vector.empty,
-  storeDeclaration: Option[EntityStoreDeclaration] = None
+  storeDeclaration: Option[EntityStoreDeclaration] = None,
+  documentation: Option[String] = None
 ) {
   def isDerived: Boolean = derived.nonEmpty
 
@@ -948,7 +968,8 @@ case class ClassCore(
   fieldCompartment: FieldCompartment = FieldCompartment.empty,
   methodCompartment: MethodCompartment = MethodCompartment.empty,
   receptionCompartment: ReceptionCompartment = ReceptionCompartment.empty,
-  directive: Directive = Directive.default
+  directive: Directive = Directive.default,
+  documentation: Option[String] = None
 ) {
   import ClassCore._
 
@@ -1784,4 +1805,42 @@ object SComponent {
         RAISE.syntaxErrorFault(s"Generated Scala name exceeds ${ScalaModel.MAX_GENERATED_NAME_LENGTH} characters: ${raw.length}")
     }
   }
+}
+
+/** Literal semantic prose for the ordinary ScalaDoc renderer, never executable source. */
+object SemanticScaladoc {
+  def text(description: org.smartdox.Description): Option[String] =
+    Option(description.content.toText()).map(_.trim).filter(_.nonEmpty).
+      orElse(Option(description.summary.toText()).map(_.trim).filter(_.nonEmpty))
+
+  def lines(
+    description: Option[String],
+    parameters: Vector[(String, Option[String])] = Vector.empty,
+    attributes: Vector[(String, Option[String])] = Vector.empty
+  ): Vector[String] = {
+    val prose = description.map(_.trim).filter(_.nonEmpty).toVector
+    val params = parameters.flatMap { case (name, text) =>
+      text.map(_.trim).filter(_.nonEmpty).map(name -> _)
+    }
+    val attrs = attributes.flatMap { case (name, text) =>
+      text.map(_.trim).filter(_.nonEmpty).map(x => name + ": " + x)
+    }
+    if (prose.isEmpty && params.isEmpty && attrs.isEmpty) Vector.empty
+    else {
+      val body = (prose ++ attrs).flatMap(x => _literal(x).split("\n", -1).toVector)
+      Vector("/**") ++ body.map(" * " + _) ++ params.flatMap { case (name, text) =>
+        val ls = _literal(text).split("\n", -1).toVector
+        Vector(" * @param " + name + " " + ls.head) ++ ls.tail.map(" * " + _)
+      } ++ Vector(" */")
+    }
+  }
+
+  private def _literal(text: String): String = "<pre>" + text.flatMap {
+    case '&' => "&amp;"
+    case '<' => "&lt;"
+    case '>' => "&gt;"
+    // Numeric entities protect comment delimiters, Unicode escapes and markup/tag syntax.
+    case c if "/\\*@{}[]`".contains(c) => "&#" + c.toInt + ";"
+    case c => c.toString
+  }.replace("\r\n", "\n").replace("\r", "\n") + "</pre>"
 }

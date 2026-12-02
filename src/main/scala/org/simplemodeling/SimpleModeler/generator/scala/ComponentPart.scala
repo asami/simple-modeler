@@ -1732,7 +1732,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     _normalize_text(p).toVector.flatMap(_.split("\r?\n").toVector.map(_.trim).filter(_.nonEmpty))
 
   private def _comment(p: Option[String]): GenM[Unit] =
-    _comment_lines(p).traverse_(x => println(s"// $x"))
+    SemanticScaladoc.lines(p).traverse_(line => println(line))
 
   private def _component_api_class_part(
     component: SComponent

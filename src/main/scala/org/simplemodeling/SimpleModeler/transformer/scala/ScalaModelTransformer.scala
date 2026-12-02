@@ -80,7 +80,8 @@ abstract class ScalaModelTransformer() extends PartialFunction[(MObject, ScalaMo
         fields,
         methods,
         receptions,
-        directive
+        directive,
+        SemanticScaladoc.text(p.description)
       )
     } finally {
       _current_object_name = previousObject
@@ -197,7 +198,8 @@ abstract class ScalaModelTransformer() extends PartialFunction[(MObject, ScalaMo
       derived = p.derived,
       web = to_web_attribute(p),
       typeConstraints = to_constraints(p.typeConstraints),
-      storeDeclaration = Some(EntityStoreDeclaration(typename, p.multiplicity))
+      storeDeclaration = Some(EntityStoreDeclaration(typename, p.multiplicity)),
+      documentation = SemanticScaladoc.text(p.description)
     )
   }
 
@@ -216,7 +218,12 @@ abstract class ScalaModelTransformer() extends PartialFunction[(MObject, ScalaMo
       hidden = p.web.hidden.getOrElse(p.column.exists(_.form.hidden)),
       readonly = p.web.readonly.getOrElse(p.readonly || p.column.exists(_.form.readonly)),
       placeholder = p.web.placeholder.orElse(p.column.flatMap(_.form.placeholder).map(_.distillDefault).map(_.trim).filterNot(_.isEmpty)),
-      help = p.web.help.orElse(_description_text(p.description)),
+      help = p.web.help.orElse {
+        ScalaModel.Context.current.documentationMode match {
+          case ScalaModel.DocumentationMode.LegacyWebHelp => _description_text(p.description)
+          case ScalaModel.DocumentationMode.SemanticScaladoc => None
+        }
+      },
       confidentiality = p.confidentiality
     )
 
@@ -254,7 +261,8 @@ abstract class ScalaModelTransformer() extends PartialFunction[(MObject, ScalaMo
       to_constraints(p.constraints),
       p.confidentiality,
       to_constraints(p.typeConstraints),
-      Some(EntityStoreDeclaration(typename, p.multiplicity))
+      Some(EntityStoreDeclaration(typename, p.multiplicity)),
+      SemanticScaladoc.text(p.description)
     )
   }
 
@@ -341,7 +349,8 @@ abstract class ScalaModelTransformer() extends PartialFunction[(MObject, ScalaMo
     val params = ParameterSequence(p.parameters.map(to_parameter).toVector)
     val result = to_result(p.result)
     val descriptor = to_descriptor(p.descriptor)
-    SMethod(MethodName(p.name), descriptor, params, result, p.body)
+    SMethod(MethodName(p.name), descriptor, params, result, p.body,
+      description = SemanticScaladoc.text(p.description))
   }
 
   final protected def to_parameter(p: MParameter): Parameter = {

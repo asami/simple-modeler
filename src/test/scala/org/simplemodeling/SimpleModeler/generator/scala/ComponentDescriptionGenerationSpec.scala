@@ -29,6 +29,27 @@ final class ComponentDescriptionGenerationSpec extends AnyWordSpec with Matchers
       source should include("ResponseDefinition(result = List(org.goldenport.schema.DataType.Named(\"String\")))")
     }
 
+    "attach safely literal ScalaDoc to service and operation declarations without changing runtime descriptions" in {
+      Given("independent runtime descriptions containing literal tags and comment delimiters")
+      val text = "Return literal */ <b>text</b> & marker.\n@param forged"
+      val source = _generate(_component(Some(text), Some(text)))
+      Then("ordinary ScalaDoc comments immediately precede both public definitions")
+      Vector("object InspectionService extends ServiceDefinition", "object InspectOperation extends OperationDefinition").foreach { declaration =>
+        val position = source.indexOf(declaration)
+        position should be >= 0
+        val start = source.lastIndexOf("/**", position)
+        start should be >= 0
+        val close = source.indexOf("*/", start)
+        close should be < position
+        val doc = source.substring(start, close)
+        doc should include ("&#42;&#47;")
+        doc should include ("&lt;b&gt;text&lt;&#47;b&gt;")
+        doc should include ("&#64;param forged")
+      }
+      And("runtime metadata retains exactly the same escaped authored string")
+      source.split(java.util.regex.Pattern.quote(s".description(${_literal(text)})"), -1).length shouldBe 3
+    }
+
     "escape authored text as one Scala string literal across quotes, slashes and line boundaries" in {
       Given("authored descriptions with quotes, backslashes, newlines, tabs and Japanese text")
       val descriptions = Gen.nonEmptyListOf(Gen.oneOf('a', 'あ', '\"', '\\', '\n', '\r', '\t'))

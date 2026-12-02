@@ -35,7 +35,8 @@ abstract class CaseClassScalaModelTransformer() extends ScalaModelTransformer() 
       derived = p.derived,
       web = to_web_attribute(p),
       confidentiality = p.confidentiality,
-      typeConstraints = to_constraints(p.typeConstraints)
+      typeConstraints = to_constraints(p.typeConstraints),
+      documentation = SemanticScaladoc.text(p.description)
     )
   }
 
