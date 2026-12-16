@@ -2036,12 +2036,29 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 
     private def _request_definition_expr(op: SMethod): String = {
       val fields = _operation_model_definition(op).map(_.parameters).getOrElse(Vector.empty)
+      val carrier = _query_schema_carrier(op)
+      carrier.foreach { value =>
+        val parameters = value.parameterSequence.parameters
+        val names = parameters.map(x => _operation_contract_name(x.name.name))
+        val declared = fields.map(x => _operation_contract_name(x.name))
+        if (names.distinct.size != names.size || declared.distinct.size != declared.size || names.toSet != declared.toSet)
+          org.goldenport.RAISE.syntaxErrorFault("Query schema carrier does not match declared request fields")
+        fields.foreach { field =>
+          val typed = parameters.find(x => _operation_contract_name(x.name.name) == _operation_contract_name(field.name)).get
+          val declaredRecord = org.simplemodeling.model.MBuiltinStructuredDataType.get(field.datatype)
+            .contains(org.simplemodeling.model.MBuiltinStructuredDataType.SemiStructuredData)
+          if ((_is_query_record_type(typed.typeName) && !declaredRecord) ||
+              (declaredRecord && !_is_query_record_type(typed.typeName) &&
+                !_is_operation_custom_structured_name(typed.typeName, field.datatype)))
+            org.goldenport.RAISE.syntaxErrorFault("Query schema carrier Record type conflicts with declared field: " + field.name)
+        }
+      }
       if (fields.nonEmpty) {
         val fieldnames = fields.map(x => _operation_contract_name(x.name)).toSet
         val additions = _request_parameters(op).filterNot(x => fieldnames.contains(_operation_contract_name(x.name.name)))
-        val typedinputs = _operation_schema_parameters(op)
+        val typedinputs = carrier.map(_.parameterSequence.parameters).getOrElse(_operation_schema_parameters(op))
         val definitions =
-          fields.map(x => _operation_field_parameter_definition_expr(x, typedinputs)) ++ additions.map(_parameter_definition_expr)
+          fields.map(x => _operation_field_parameter_definition_expr(x, typedinputs, carrier.isDefined)) ++ additions.map(_parameter_definition_expr)
         s"RequestDefinition(parameters = List(${definitions.mkString(", ")}))"
       }
       else {
@@ -2057,6 +2074,18 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 
     private def _operation_contract_name(p: String): String =
       Option(p).getOrElse("").filter(_.isLetterOrDigit).toLowerCase(java.util.Locale.ROOT)
+
+    private def _query_schema_carrier(op: SMethod): Option[SClassBase] = {
+      val wrapper = op.parameters.parameters.headOption.flatMap(_.value)
+      val parameters = wrapper.map(_.parameterSequence.parameters).getOrElse(Vector.empty)
+      if (op.descriptor.kind != SMethod.Kind.Query || !parameters.exists(_.name.name == ComponentPart.querySchemaCarrierName)) None
+      else parameters match {
+        case Vector(record, carrier) if op.descriptor.kind == SMethod.Kind.Query &&
+            record.typeName.fullName == "org.goldenport.record.Record" && record.value.isEmpty &&
+            carrier.name.name == ComponentPart.querySchemaCarrierName && carrier.value.isDefined => carrier.value
+        case _ => org.goldenport.RAISE.syntaxErrorFault("Invalid query schema carrier")
+      }
+    }
 
     private def _operation_schema_parameters(op: SMethod): Vector[Parameter] = {
       def _flatten_(p: Parameter): Vector[Parameter] = {
@@ -2101,8 +2130,9 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     }
 
     private def _request_parameters(op: SMethod): Vector[Parameter] = {
+      val hasQueryCarrier = _query_schema_carrier(op).isDefined
       def flatten(p: Parameter): Vector[Parameter] =
-        p.value match {
+        if (hasQueryCarrier && p.name.name == ComponentPart.querySchemaCarrierName) Vector.empty else p.value match {
           case Some(v) =>
             v.parameterSequence.parameters.
               filterNot(x => x.name.name == "_failures" || _is_simple_object_attribute_parameter(x)).
@@ -2154,17 +2184,26 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 
     private def _operation_field_parameter_definition_expr(
       p: SComponent.OperationField,
-      typedinputs: Vector[Parameter]
+      typedinputs: Vector[Parameter],
+      querycarrier: Boolean
     ): String = {
       val name = _string_literal(p.name)
       val multiplicity = _schema_multiplicity_expr(p.multiplicity)
       val datatype = typedinputs
         .find(x => _operation_contract_name(x.name.name) == _operation_contract_name(p.name))
         .filter(x => _is_operation_structured_type(x.typeName) || _is_operation_custom_structured_name(x.typeName, p.datatype))
-        .map(x => schema_datatype_expr(x.typeName))
+        .map(x => if (querycarrier && _is_query_record_type(x.typeName))
+          """org.goldenport.schema.DataType.Named("record")""" else schema_datatype_expr(x.typeName))
         .getOrElse(_schema_datatype_expr(p.datatype))
       val web = _operation_field_web_column_expr(p)
       s"ParameterDefinition(content = org.goldenport.value.BaseContent.simple($name), kind = ParameterDefinition.Kind.Property, domain = org.goldenport.schema.ValueDomain(datatype = $datatype, multiplicity = $multiplicity), web = $web, confidentiality = ${_operation_field_confidentiality_expr(p)})"
+    }
+
+    private def _is_query_record_type(t: TypeName): Boolean = t match {
+      case TypeName.Container(_, child) => _is_query_record_type(child)
+      case TypeName.Structured(org.simplemodeling.model.MBuiltinStructuredDataType.SemiStructuredData) => true
+      case TypeName.Plain(pkg, "Record", _) if pkg.name == "org.goldenport.record" => true
+      case _ => false
     }
 
     private def _operation_field_web_column_expr(
@@ -2304,6 +2343,9 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     private def _param_descriptors(op: SMethod): Vector[(String, TypeName)] =
       op.parameters.parameters.headOption match {
         case Some(s) => s.value match {
+          case Some(v) if _query_schema_carrier(op).isDefined =>
+            val record = v.parameterSequence.parameters.head
+            Vector((record.name.name, record.typeName))
           case Some(v) => _command_value_descriptors(op, v).getOrElse(_action_descriptors(v))
           case None => Vector((s.name.name, s.typeName))
         }
@@ -2714,6 +2756,11 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 }
 
 object ComponentPart {
+  private val querySchemaCarrierName = "__querySchemaCarrier"
+
+  def queryRecordParameters(value: org.simplemodeling.model.MValue): List[org.simplemodeling.model.MParameter] =
+    List(org.simplemodeling.model.MParameter.record,
+      org.simplemodeling.model.MParameter(querySchemaCarrierName, value))
 }
 
 /*

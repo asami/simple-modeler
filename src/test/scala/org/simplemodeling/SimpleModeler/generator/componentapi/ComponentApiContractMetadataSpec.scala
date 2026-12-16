@@ -16,6 +16,33 @@ import org.simplemodeling.model.domain.{MDomainComponent, MDomainValue}
  */
 final class ComponentApiContractMetadataSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "ComponentApiContractMetadata" should {
+    "project builtin Record attributes without resolving an authored type" in {
+      val field = MAttribute(Designation("context"), MBuiltinStructuredDataType.SemiStructuredData, MZeroOne, Nil, None)
+      val model = _contract_model("RunRequest", extraattributes = List(field))
+      val metadata = ComponentApiContractMetadata.generate(model).right.get
+      val api = metadata.provided.head
+      val request = api.publicTypes.find(_.className == "example.value.RunRequest").get
+      request.attributes should contain (ComponentApiContractMetadata.PublicAttribute(
+        "context", "Record", MZeroOne.label))
+      metadata.toCanonicalJson should include (s""""name":"context","typeName":"Record","multiplicity":"${MZeroOne.label}"""")
+      api.publicTypes.map(_.className) should not contain "SemiStructuredData"
+    }
+
+    "retain an authored Record value as a public type" in {
+      val authored = _value(MPackageRef("example"), "Record", List(_scalar_attribute("text", "String", XString)))
+      val field = MAttribute(Designation("custom"), MObjectAttributeType(MObjectRef.create("example.Record")), MOne, Nil, None)
+      val builtin = MAttribute(Designation("context"), MBuiltinStructuredDataType.SemiStructuredData, MZeroOne, Nil, None)
+      val metadata = ComponentApiContractMetadata.generate(
+        _contract_model("RunRequest", extraattributes = List(field, builtin), extraobjects = Vector(authored))).right.get
+      val api = metadata.provided.head
+      api.publicTypes.map(_.className) should contain ("example.value.Record")
+      api.publicTypes.find(_.className == "example.value.RunRequest").get.attributes
+        .find(_.name == "custom").get.typeName shouldBe "example.value.Record"
+      api.publicTypes.find(_.className == "example.value.RunRequest").get.attributes
+        .find(_.name == "context").get.typeName shouldBe "Record"
+      metadata.toCanonicalJson should include ("\"name\":\"custom\",\"typeName\":\"example.value.Record\"")
+    }
+
     "derive provided and required API contracts from the CML model graph" in {
       Given("a provider API with nested values and a powertype plus a required socket set")
       val model = _contract_model("RunRequest")
@@ -159,7 +186,9 @@ final class ComponentApiContractMetadataSpec extends AnyWordSpec with Matchers w
     requiredmultiplicity: Option[String] = Some("*"),
     explicitrequired: Boolean = true,
     requestfieldname: String = "nested",
-    requestscalartype: DataType = XString
+    requestscalartype: DataType = XString,
+    extraattributes: List[MAttribute] = Nil,
+    extraobjects: Vector[MObject] = Vector.empty
   ): SimpleModel = {
     val packageref = MPackageRef("example")
     val pkg = MPackage("example", MPackageRef.default, Vector.empty)
@@ -167,7 +196,7 @@ final class ComponentApiContractMetadataSpec extends AnyWordSpec with Matchers w
     val request = _value(packageref, "RunRequest", List(
       _attribute(requestfieldname, "NestedValue"),
       _scalar_attribute("title", "Title", requestscalartype)
-    ))
+    ) ++ extraattributes)
     val response = _value(packageref, "RunResponse")
     val mode = MPowertype(Description.name("RunMode"), packageref, Nil)
     val operation = MOperation.command(
@@ -211,7 +240,7 @@ final class ComponentApiContractMetadataSpec extends AnyWordSpec with Matchers w
         ))
       )
     )
-    SimpleModel(Vector(provider, consumer, nested, requestwithpowertype, response, mode))
+    SimpleModel(Vector(provider, consumer, nested, requestwithpowertype, response, mode) ++ extraobjects)
   }
 
   private def _operation_definition(requesttype: String): MComponent.OperationDefinition =
