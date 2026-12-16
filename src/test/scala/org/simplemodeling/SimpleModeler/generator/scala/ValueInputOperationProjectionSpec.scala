@@ -1,5 +1,8 @@
 package org.simplemodeling.SimpleModeler.generator.scala
 
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Path, Paths}
+import java.util.concurrent.TimeUnit
 import org.goldenport.values.Designation
 import org.scalacheck.{Gen, Prop, Test}
 import org.scalatest.GivenWhenThen
@@ -10,7 +13,7 @@ import org.simplemodeling.model._
 import org.simplemodeling.model.domain.{MDomainComponent, MDomainResource, MDomainValue}
 import org.simplemodeling.SimpleModeler.generator.scala.model._
 import org.simplemodeling.SimpleModeler.generator.scala.Scala3ClassGeneratorBase.ClassKind
-import org.simplemodeling.SimpleModeler.generators.scala.Scala3ComponentGenerator
+import org.simplemodeling.SimpleModeler.generators.scala.{Scala3ComponentGenerator, Scala3ComponentFamilyGenerator}
 import org.simplemodeling.SimpleModeler.transformer.scala.ScalaModelTransformer.Purpose
 import org.simplemodeling.SimpleModeler.transformers.scala.ComponentScalaModelTransformer
 
@@ -212,6 +215,112 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
         source should not include "datatype = org.goldenport.schema.XSemiStructuredData"
       }
 
+      "use a typed schema carrier for a whole-record query" in {
+        val input = _value("QueryInput", List(
+          _attribute("context", MBuiltinStructuredDataType.SemiStructuredData, MZeroOne),
+          _attribute("payload", MBuiltinStructuredDataType.Json, MOne)))
+        val operation = MOperation.query("health", ComponentPart.queryRecordParameters(input), MResult(MObjectRef.record))
+        val fields = _fields(input.attributes).map { f =>
+          if (f.name == "context") f.copy(confidentiality = Some("secret")) else f
+        }
+        val (_, source) = _generate(_component(operation, "HealthRecord", "RECORD", fields), Vector(input))
+        _action_fields(_action_declaration(source, "HealthQuery")) shouldBe
+          Vector("request" -> "Request", "record" -> "Record")
+        val request = _request_line(source)
+        _request_names(request) shouldBe Vector("context", "payload")
+        _request_field(request, "context") should include ("DataType.Named(\"record\")")
+        _request_field(request, "context") should include ("Multiplicity.ZeroOne")
+        _request_field(request, "context") should include ("getOrPublic(Some(\"secret\"))")
+        _request_field(request, "payload") should include ("org.goldenport.schema.XJson")
+        source should include ("Consequence.zipN(specification.request.parameters.map(resolveParameter))")
+        val action = source.substring(source.indexOf("object HealthQuery"))
+        action.indexOf("validateRequest(request)") should be < action.indexOf("Consequence.success(request.toRecord)")
+      }
+
+      "use the carrier field when its name collides with the whole-record argument" in {
+        val input = _value("QueryInput", List(
+          _attribute("record", MBuiltinStructuredDataType.Json, MOne),
+          _attribute("context", MBuiltinStructuredDataType.SemiStructuredData, MZeroOne)))
+        val operation = MOperation.query("health", ComponentPart.queryRecordParameters(input), MResult(MObjectRef.record))
+        val (_, source) = _generate(_component(operation, "HealthRecord", "RECORD", _fields(input.attributes)), Vector(input))
+        _action_fields(_action_declaration(source, "HealthQuery")) shouldBe
+          Vector("request" -> "Request", "record" -> "Record")
+        val request = _request_line(source)
+        _request_names(request) shouldBe Vector("record", "context")
+        _request_field(request, "record") should include ("org.goldenport.schema.XJson")
+        _request_field(request, "context") should include ("DataType.Named(\"record\")")
+        _request_field(request, "context") should include ("Multiplicity.ZeroOne")
+      }
+
+      "reject a query carrier missing its declared context" in {
+        val input = _value("QueryInput", List(_attribute("other", MDataType.string, MOne)))
+        val operation = MOperation.query("health", ComponentPart.queryRecordParameters(input), MResult(MObjectRef.record))
+        val component = _component(operation, "HealthRecord", "RECORD",
+          Vector(MComponent.OperationField("context", "record", multiplicity = "?")))
+        intercept[Exception] { _generate(component, Vector(input)) }
+      }
+
+      "reject conflicting semantic Record declarations" in {
+        Vector(
+          (_attribute("context", MDataType.string, MZeroOne), "record"),
+          (_attribute("context", MBuiltinStructuredDataType.SemiStructuredData, MZeroOne), "json")
+        ).foreach { case (attribute, spelling) =>
+          val input = _value("QueryInput", List(attribute))
+          val operation = MOperation.query("health", ComponentPart.queryRecordParameters(input), MResult(MObjectRef.record))
+          val component = _component(operation, "HealthRecord", "RECORD",
+            Vector(MComponent.OperationField("context", spelling, multiplicity = "?")))
+          intercept[Exception] { _generate(component, Vector(input)) }
+        }
+      }
+
+      "compile and run the generated Record query against the selected runtime" in {
+        val evidence = sys.env.get("NICT_QUERY_SCALA3_EVIDENCE_ROOT")
+        assume(evidence.nonEmpty, "The native validation selects the generated query runtime fixture.")
+        val toolClasspath = _fixture_classpath("NICT_QUERY_SCALA3_TOOL_CLASSPATH_FILE")
+        val runtimeClasspath = _fixture_classpath("NICT_QUERY_SCALA3_RUNTIME_CLASSPATH_FILE")
+        val root = Paths.get(evidence.get).toAbsolutePath.normalize
+        Files.createDirectories(root)
+        val run = Files.createTempDirectory(root, "record-query-")
+        val input = _value("QueryInput", List(_attribute("context", MBuiltinStructuredDataType.SemiStructuredData, MZeroOne)))
+        val operation = MOperation.query("health", ComponentPart.queryRecordParameters(input), MResult(MObjectRef.record))
+        val component = _component(operation, "HealthRecord", "RECORD", _fields(input.attributes), outputtype = "record")
+        val registered = ScalaModel.Context.fromObjects(Vector(input, component))
+        val context = ScalaModel.Context.Default(componentNamespace = Some("org.example"), componentLocalId = Some("Example"),
+          declaredTypeRegistry = registered.declaredTypeRegistry)
+        val sources = new Scala3ComponentFamilyGenerator(context).generate(component).take.slots
+        val sourceRoot = Files.createDirectories(run.resolve("sources"))
+        val paths = sources.map { slot =>
+          val path = sourceRoot.resolve(slot.path).normalize
+          require(path.startsWith(sourceRoot))
+          Files.createDirectories(path.getParent)
+          Files.write(path, slot.content.getBytes(UTF_8))
+          path
+        }
+        val fixture = sourceRoot.resolve("RecordQueryFixture.scala")
+        Files.write(fixture, """
+          |import example.ExampleComponent.SubmissionService.*
+          |import org.goldenport.protocol.{Property, Request}
+          |import org.goldenport.record.Record
+          |object RecordQueryFixture {
+          |  def main(args: Array[String]): Unit = {
+          |    val context = Record.data("key" -> "value")
+          |    val present = Request.ofOperation("health").copy(properties = List(Property("context", context, None)))
+          |    val absent = Request.ofOperation("health")
+          |    val invalid = present.copy(properties = List(Property("context", context, None), Property("context", context, None)))
+          |    assert(HealthOperation.specification.request.parameters.size == 1)
+          |    assert(HealthQuery.create(present).take.record == present.toRecord)
+          |    assert(HealthOperation.createOperationRequest(absent).take.record == absent.toRecord)
+          |    assert(!HealthQuery.create(invalid).isSuccess)
+          |  }
+          |}
+          |""".stripMargin.getBytes(UTF_8))
+        val classes = Files.createDirectories(run.resolve("classes"))
+        _fixture_java(toolClasspath, "dotty.tools.dotc.Main", Vector("-classpath", runtimeClasspath,
+          "-d", classes.toString) ++ paths.map(_.toString) :+ fixture.toString, run.resolve("compile.log"))
+        _fixture_java(runtimeClasspath + java.io.File.pathSeparator + classes, "RecordQueryFixture", Vector.empty, run.resolve("run.log"))
+        info("Generated Record query evidence: " + run)
+      }
+
       "retain the existing entity update family even under matching COMMAND_VALUE metadata" in {
         Given("an actual entity Update carrier with either legacy command or matching COMMAND_VALUE metadata")
         val entity = MDomainResource(description = Description.name("Person"), affiliation = MPackageRef("example"),
@@ -307,6 +416,26 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
     }
   }
 
+  private def _fixture_classpath(variable: String): String = {
+    val path = sys.env.getOrElse(variable, fail("Missing native query classpath registration: " + variable))
+    val value = new String(Files.readAllBytes(Paths.get(path)), UTF_8).trim
+    value should not be empty
+    value
+  }
+
+  private def _fixture_java(classpath: String, main: String, arguments: Vector[String], log: Path): Unit = {
+    val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
+    val command = Vector(java, "-cp", classpath, main) ++ arguments
+    Files.write(log.resolveSibling(log.getFileName.toString + ".command.txt"), command.mkString("\n").getBytes(UTF_8))
+    val process = new ProcessBuilder(command: _*).redirectErrorStream(true).redirectOutput(log.toFile).start()
+    if (!process.waitFor(240, TimeUnit.SECONDS)) {
+      process.destroyForcibly()
+      process.waitFor()
+      fail("Generated query fixture timed out; retained log: " + log)
+    }
+    withClue("Generated query fixture failed; retained log: " + log) { process.exitValue() shouldBe 0 }
+  }
+
   private def _attribute(name: String, datatype: MAttributeType, multiplicity: MMultiplicity): MAttribute =
     MAttribute(Designation(name), datatype, multiplicity, Nil, None)
 
@@ -337,7 +466,8 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
     inputname: String,
     inputkind: String,
     fields: Vector[MComponent.OperationField],
-    entities: Vector[MEntity] = Vector.empty
+    entities: Vector[MEntity] = Vector.empty,
+    outputtype: String = "unit"
   ): MDomainComponent = {
     val pkg = MPackage("example", MPackageRef.default, Vector.empty)
     val kind = operation.descriptor.kind match {
@@ -348,7 +478,7 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
       MObject.Core(MPackageRef("example"), services = List(MService(pkg, "Submission", Seq(operation)))),
       MComponent.Core(entities = entities, operationDefinitions = Vector(
         MComponent.OperationDefinition(name = operation.name, kind = kind, inputType = inputname,
-          outputType = "unit", inputValueKind = inputkind, parameters = fields))))
+          outputType = outputtype, inputValueKind = inputkind, parameters = fields))))
   }
 
   private def _transform(component: MDomainComponent, declarations: Vector[MObject]): (SComponent, ScalaModel.Context) = {
