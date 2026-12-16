@@ -292,7 +292,7 @@ object ComponentApiContractMetadata {
     objects: Vector[MObject]
   ): PublicAttribute = {
     val typename = attribute.attributeType match {
-      case MBuiltinStructuredDataType.SemiStructuredData => "org.goldenport.record.Record"
+      case MBuiltinStructuredDataType.SemiStructuredData => "Record"
       case reference: MObjectAttributeType if reference.name == "Record" =>
         objects.find(_.qualifiedName == s"${reference.ref.packageName}.${reference.ref.objectName}")
           .map(_generated_object_type(component, _)).getOrElse(reference.name)
