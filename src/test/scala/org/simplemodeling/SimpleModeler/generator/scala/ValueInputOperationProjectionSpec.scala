@@ -289,12 +289,34 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
           |    val absent = Request.ofOperation("health")
           |    val invalid = present.copy(properties = List(Property("context", context, None), Property("context", context, None)))
           |    assert(HealthOperation.specification.request.parameters.size == 1)
+          |    assert(new example.ExampleComponent().operationDefinitions.map(_.name) == Vector("health"))
           |    assert(HealthQuery.create(present).take.record == present.toRecord)
           |    assert(HealthOperation.createOperationRequest(absent).take.record == absent.toRecord)
           |    assert(!HealthQuery.create(invalid).isSuccess)
           |  }
           |}
           |""".stripMargin)
+      }
+
+      "keep inline operation metadata list methods bounded" in {
+        val operations = Vector.tabulate(24)(i => MOperation.query(s"ping$i", List(MParameter.record), MResult(MObjectRef.record)))
+        val model = _component(operations.head, "Record", "RECORD", Vector.empty, outputtype = "record")
+        val definitions = operations.map(op => model.operationDefinitions.head.copy(name = op.name))
+        val pkg = MPackage("example", MPackageRef.default, Vector.empty)
+        val signature = "override def operationDefinitions: Vector[org.goldenport.cncf.operation.CmlOperationDefinition] ="
+        Vector(0, 1, 24).foreach { size =>
+          val component = model.copy(
+            objectCore = model.objectCore.copy(services = List(MService(pkg, "Submission", operations.take(size.max(1))))),
+            componentCore = model.componentCore.copy(operationDefinitions = definitions.take(size)))
+          val (_, source) = _generate(component, Vector.empty)
+          if (size == 0) {
+            source should include (s"$signature Vector.empty")
+            source should not include "private def operationDefinition1:"
+          } else {
+            source should not include "object ExampleComponentOperationDefinitions1"
+            _assert_metadata_batch(source, signature, size)
+          }
+        }
       }
 
       "compile and run sharded QUERY and COMMAND actions alongside colliding authored names" in {
@@ -315,8 +337,14 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
         val read = model.operationDefinitions.head.copy(entityName = Some("Reader"))
         val write = MComponent.OperationDefinition(name = "submit", kind = "COMMAND", entityName = Some("Writer"),
           inputType = "Factory", outputType = "unit", inputValueKind = "COMMAND_VALUE", parameters = _fields(commandInput.attributes))
+        val wideFields = Vector.tabulate(48) { i =>
+          MComponent.OperationField(s"field$i", "string", multiplicity = "?", label = Some(s"Field $i"),
+            controlType = Some("text"), placeholder = Some(s"Enter field $i"), help = Some(s"Help for field $i"),
+            required = Some(false), confidentiality = Some("private"))
+        }
         val definitions = Vector(read, write) ++ fillers.take(24).map { op =>
-          MComponent.OperationDefinition(name = op.name, kind = "QUERY", inputType = "Record", outputType = "record", inputValueKind = "RECORD")
+          MComponent.OperationDefinition(name = op.name, kind = "QUERY", inputType = "Record", outputType = "record",
+            inputValueKind = "RECORD", resultFields = wideFields)
         } :+ read.copy(name = "healthAgain")
         val pkg = MPackage("example", MPackageRef.default, Vector.empty)
         val methods = Vector(health, command) ++ fillers :+ again
@@ -324,7 +352,7 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
           objectCore = model.objectCore.copy(services = List(MService(pkg, "Submission", methods))),
           componentCore = model.componentCore.copy(operationDefinitions = definitions))
 
-        _compile_fixture(component, Vector(queryInput, commandInput), "ShardedActionsFixture", """
+        val sources = _compile_fixture(component, Vector(queryInput, commandInput), "ShardedActionsFixture", """
           |import example.ExampleComponent
           |import example.ExampleComponentSubmissionServiceReaderOperations1_2
           |import example.ExampleComponentSubmissionServiceReaderOperations1_2.{HealthActionCall, HealthOperation, HealthQuery}
@@ -339,7 +367,17 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
           |  def main(args: Array[String]): Unit = {
           |    val declared = Vector("health", "submit") ++ (0 until 63).map(i => s"ping$i") :+ "healthAgain"
           |    assert(ExampleComponent.SubmissionService.operations.operations.toVector.map(_.name) == declared)
-          |    assert(new ExampleComponent().operationDefinitions.map(_.name) == (declared.take(26) :+ "healthAgain"))
+          |    val metadata = new ExampleComponent().operationDefinitions
+          |    assert(metadata.map(_.name) == (declared.take(26) :+ "healthAgain"))
+          |    metadata.slice(2, 26).foreach { definition =>
+          |      assert(definition.resultFields.map(_.name) == Vector.tabulate(48)(i => s"field$i"))
+          |      definition.resultFields.zipWithIndex.foreach { case (field, i) =>
+          |        assert(field.datatype == "string" && field.multiplicity == "?")
+          |        assert(field.label.contains(s"Field $i") && field.controlType.contains("text"))
+          |        assert(field.placeholder.contains(s"Enter field $i") && field.help.contains(s"Help for field $i"))
+          |        assert(field.required.contains(false) && field.confidentiality.contains("private"))
+          |      }
+          |    }
           |    assert(example.ExampleComponentSubmissionServiceReaderOperations1.states.map(_.name) == Vector("init"))
           |    assert(classOf[example.ExampleComponentSubmissionServiceWriterOperations2].getSimpleName ==
           |      "ExampleComponentSubmissionServiceWriterOperations2")
@@ -390,6 +428,12 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
           |  }
           |}
           |""".stripMargin, authoredValues = authoredValues, authoredStateMachines = Vector(stateMachine))
+        val signature = "def definitions: Vector[org.goldenport.cncf.operation.CmlOperationDefinition] ="
+        Vector("ExampleComponentOperationDefinitions1_2" -> 24, "ExampleComponentOperationDefinitions2" -> 3).foreach {
+          case (name, size) =>
+            val source = sources.find(_.contains(s"object $name {")).getOrElse(fail(s"generated metadata shard missing: $name"))
+            _assert_metadata_batch(source, signature, size)
+        }
       }
 
       "retain the existing entity update family even under matching COMMAND_VALUE metadata" in {
@@ -487,6 +531,19 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
     }
   }
 
+  private def _assert_metadata_batch(source: String, signature: String, size: Int): Unit = {
+    val lines = source.linesIterator.map(_.trim).toVector
+    val start = lines.indexOf(s"$signature Vector(")
+    start should be >= 0
+    val names = Vector.tabulate(size)(i => s"operationDefinition${i + 1}")
+    lines.slice(start + 1, start + 1 + size).map(_.stripSuffix(",")) shouldBe names
+    lines(start + 1 + size) shouldBe ")"
+    val constructors = lines.collect { case line if line.startsWith("private def operationDefinition") =>
+      line.stripPrefix("private def ").takeWhile(_ != ':')
+    }
+    constructors shouldBe names
+  }
+
   private def _compile_fixture(
     component: MDomainComponent,
     declarations: Vector[MObject],
@@ -494,7 +551,7 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
     source: String,
     authoredValues: Vector[MDomainValue] = Vector.empty,
     authoredStateMachines: Vector[MStateMachine] = Vector.empty
-  ): Unit = {
+  ): Vector[String] = {
     val evidence = sys.env.get("NICT_QUERY_SCALA3_EVIDENCE_ROOT")
     assume(evidence.nonEmpty, "The native validation selects the generated action runtime fixture.")
     val toolClasspath = _fixture_classpath("NICT_QUERY_SCALA3_TOOL_CLASSPATH_FILE")
@@ -525,6 +582,7 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
       "-d", classes.toString) ++ paths.map(_.toString) :+ fixture.toString, run.resolve("compile.log"))
     _fixture_java(runtimeClasspath + java.io.File.pathSeparator + classes, main, Vector.empty, run.resolve("run.log"))
     info("Generated action evidence: " + run)
+    componentSources.map(_.content)
   }
 
   private def _fixture_classpath(variable: String): String = {

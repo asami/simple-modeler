@@ -608,13 +608,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     if (defs.isEmpty) {
       println(s"$signature Vector.empty")
     } else if (shards.isEmpty) {
-      for {
-        _ <- println(s"$signature Vector(")
-        _ <- indent
-        _ <- _operation_definition_exprs(defs)
-        _ <- outdent
-        _ <- println(")")
-      } yield ()
+      _operation_definition_batch(signature, defs)
     } else {
       for {
         _ <- println(signature)
@@ -639,27 +633,31 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
       .map(name => s"private[$name] ").getOrElse("")
     processor.metadataShards.map { case (name, definitions) =>
       name -> block(s"${scope}object $name") {
-        for {
-          _ <- block(s"def definitions: Vector[${_operation_definition_type}] = Vector(") {
-            _operation_definition_exprs(definitions)
-          }
-          _ <- println(")")
-        } yield ()
+        _operation_definition_batch(s"def definitions: Vector[${_operation_definition_type}] =", definitions)
       }
     }
   }
 
-  private def _operation_definition_exprs(
-    defs: Vector[SComponent.OperationDefinition]
-  ): GenM[Unit] =
-    defs.zipWithIndex.foldLeft(unit) { case (z, (d, i)) =>
-      z.flatMap { _ =>
-        for {
-          _ <- _operation_definition_expr(d)
-          _ <- if (i < defs.length - 1) println(",") else unit
-        } yield ()
-      }
+  private def _operation_definition_batch(
+    signature: String,
+    definitions: Vector[SComponent.OperationDefinition]
+  ): GenM[Unit] = {
+    val constructors = definitions.zipWithIndex.map { case (definition, index) =>
+      s"operationDefinition${index + 1}" -> definition
     }
+    // Wide request and result schemas can exceed the JVM method size limit as a single Vector expression.
+    for {
+      _ <- block(s"$signature Vector(") {
+        _comma_separated_lines(constructors.map(_._1))
+      }
+      _ <- println(")")
+      _ <- constructors.traverse_ { case (name, definition) =>
+        block(s"private def $name: ${_operation_definition_type} =") {
+          _operation_definition_expr(definition)
+        }
+      }
+    } yield ()
+  }
 
   private def _operation_definition_expr(
     d: SComponent.OperationDefinition
