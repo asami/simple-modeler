@@ -3,6 +3,7 @@ package org.simplemodeling.SimpleModeler.generator.scala
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.TimeUnit
+import org.goldenport.collection.VectorMap
 import org.goldenport.values.Designation
 import org.scalacheck.{Gen, Prop, Test}
 import org.scalatest.GivenWhenThen
@@ -10,10 +11,10 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.smartdox.Description
 import org.simplemodeling.model._
-import org.simplemodeling.model.domain.{MDomainComponent, MDomainResource, MDomainValue}
+import org.simplemodeling.model.domain.{MDomainComponent, MDomainResource, MDomainStateMachine, MDomainValue}
 import org.simplemodeling.SimpleModeler.generator.scala.model._
 import org.simplemodeling.SimpleModeler.generator.scala.Scala3ClassGeneratorBase.ClassKind
-import org.simplemodeling.SimpleModeler.generators.scala.{Scala3ComponentGenerator, Scala3ComponentFamilyGenerator}
+import org.simplemodeling.SimpleModeler.generators.scala.{Scala3ComponentGenerator, Scala3ComponentFamilyGenerator, Scala3StateMachineFamilyGenerator, Scala3ValueFamilyGenerator}
 import org.simplemodeling.SimpleModeler.transformer.scala.ScalaModelTransformer.Purpose
 import org.simplemodeling.SimpleModeler.transformers.scala.ComponentScalaModelTransformer
 
@@ -274,30 +275,10 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
       }
 
       "compile and run the generated Record query against the selected runtime" in {
-        val evidence = sys.env.get("NICT_QUERY_SCALA3_EVIDENCE_ROOT")
-        assume(evidence.nonEmpty, "The native validation selects the generated query runtime fixture.")
-        val toolClasspath = _fixture_classpath("NICT_QUERY_SCALA3_TOOL_CLASSPATH_FILE")
-        val runtimeClasspath = _fixture_classpath("NICT_QUERY_SCALA3_RUNTIME_CLASSPATH_FILE")
-        val root = Paths.get(evidence.get).toAbsolutePath.normalize
-        Files.createDirectories(root)
-        val run = Files.createTempDirectory(root, "record-query-")
         val input = _value("QueryInput", List(_attribute("context", MBuiltinStructuredDataType.SemiStructuredData, MZeroOne)))
         val operation = MOperation.query("health", ComponentPart.queryRecordParameters(input), MResult(MObjectRef.record))
         val component = _component(operation, "HealthRecord", "RECORD", _fields(input.attributes), outputtype = "record")
-        val registered = ScalaModel.Context.fromObjects(Vector(input, component))
-        val context = ScalaModel.Context.Default(componentNamespace = Some("org.example"), componentLocalId = Some("Example"),
-          declaredTypeRegistry = registered.declaredTypeRegistry)
-        val sources = new Scala3ComponentFamilyGenerator(context).generate(component).take.slots
-        val sourceRoot = Files.createDirectories(run.resolve("sources"))
-        val paths = sources.map { slot =>
-          val path = sourceRoot.resolve(slot.path).normalize
-          require(path.startsWith(sourceRoot))
-          Files.createDirectories(path.getParent)
-          Files.write(path, slot.content.getBytes(UTF_8))
-          path
-        }
-        val fixture = sourceRoot.resolve("RecordQueryFixture.scala")
-        Files.write(fixture, """
+        _compile_fixture(component, Vector(input), "RecordQueryFixture", """
           |import example.ExampleComponent.SubmissionService.*
           |import org.goldenport.protocol.{Property, Request}
           |import org.goldenport.record.Record
@@ -313,12 +294,102 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
           |    assert(!HealthQuery.create(invalid).isSuccess)
           |  }
           |}
-          |""".stripMargin.getBytes(UTF_8))
-        val classes = Files.createDirectories(run.resolve("classes"))
-        _fixture_java(toolClasspath, "dotty.tools.dotc.Main", Vector("-classpath", runtimeClasspath,
-          "-d", classes.toString) ++ paths.map(_.toString) :+ fixture.toString, run.resolve("compile.log"))
-        _fixture_java(runtimeClasspath + java.io.File.pathSeparator + classes, "RecordQueryFixture", Vector.empty, run.resolve("run.log"))
-        info("Generated Record query evidence: " + run)
+          |""".stripMargin)
+      }
+
+      "compile and run sharded QUERY and COMMAND actions alongside colliding authored names" in {
+        val queryInput = _value("QueryInput", List(_attribute("context", MBuiltinStructuredDataType.SemiStructuredData, MZeroOne)))
+        val commandInput = _value("Factory", List(_attribute("payload", MBuiltinStructuredDataType.Json, MOne)))
+        val authoredValues = Vector("ExampleComponentSubmissionServiceWriterOperations2",
+          "ExampleComponentSubmissionServiceWriterOperations2Factory", "ExampleComponentOperationDefinitions1")
+          .map(name => _value(name, List(_attribute("text", MDataType.string, MOne))))
+        val stateMachine = new MDomainStateMachine(
+          Description.name("ExampleComponentSubmissionServiceReaderOperations1"), MPackageRef("example"))
+        val initialState = MState.initState(stateMachine)
+        stateMachine.setStates(VectorMap(initialState.name -> initialState))
+        val health = MOperation.query("health", ComponentPart.queryRecordParameters(queryInput), MResult(MObjectRef.record))
+        val command = _command(commandInput)
+        val fillers = Vector.tabulate(63)(i => MOperation.query(s"ping$i", MParameter.record, MResult(MObjectRef.record)))
+        val again = MOperation.query("healthAgain", ComponentPart.queryRecordParameters(queryInput), MResult(MObjectRef.record))
+        val model = _component(health, "HealthRecord", "RECORD", _fields(queryInput.attributes), outputtype = "record")
+        val read = model.operationDefinitions.head.copy(entityName = Some("Reader"))
+        val write = MComponent.OperationDefinition(name = "submit", kind = "COMMAND", entityName = Some("Writer"),
+          inputType = "Factory", outputType = "unit", inputValueKind = "COMMAND_VALUE", parameters = _fields(commandInput.attributes))
+        val definitions = Vector(read, write) ++ fillers.take(24).map { op =>
+          MComponent.OperationDefinition(name = op.name, kind = "QUERY", inputType = "Record", outputType = "record", inputValueKind = "RECORD")
+        } :+ read.copy(name = "healthAgain")
+        val pkg = MPackage("example", MPackageRef.default, Vector.empty)
+        val methods = Vector(health, command) ++ fillers :+ again
+        val component = model.copy(
+          objectCore = model.objectCore.copy(services = List(MService(pkg, "Submission", methods))),
+          componentCore = model.componentCore.copy(operationDefinitions = definitions))
+
+        _compile_fixture(component, Vector(queryInput, commandInput), "ShardedActionsFixture", """
+          |import example.ExampleComponent
+          |import example.ExampleComponentSubmissionServiceReaderOperations1_2
+          |import example.ExampleComponentSubmissionServiceReaderOperations1_2.{HealthActionCall, HealthOperation, HealthQuery}
+          |import example.ExampleComponentSubmissionServiceWriterOperations2_2
+          |import example.ExampleComponentSubmissionServiceWriterOperations2_2.{Factory, SubmitActionCall, SubmitOperation}
+          |import io.circe.Json
+          |import org.goldenport.cncf.action.ActionCall
+          |import org.goldenport.cncf.component.Component
+          |import org.goldenport.protocol.{Property, Request}
+          |import org.goldenport.record.Record
+          |object ShardedActionsFixture {
+          |  def main(args: Array[String]): Unit = {
+          |    val declared = Vector("health", "submit") ++ (0 until 63).map(i => s"ping$i") :+ "healthAgain"
+          |    assert(ExampleComponent.SubmissionService.operations.operations.toVector.map(_.name) == declared)
+          |    assert(new ExampleComponent().operationDefinitions.map(_.name) == (declared.take(26) :+ "healthAgain"))
+          |    assert(example.ExampleComponentSubmissionServiceReaderOperations1.states.map(_.name) == Vector("init"))
+          |    assert(classOf[example.ExampleComponentSubmissionServiceWriterOperations2].getSimpleName ==
+          |      "ExampleComponentSubmissionServiceWriterOperations2")
+          |    assert(classOf[example.ExampleComponentSubmissionServiceWriterOperations2Factory].getSimpleName ==
+          |      "ExampleComponentSubmissionServiceWriterOperations2Factory")
+          |    assert(classOf[example.ExampleComponentOperationDefinitions1].getSimpleName == "ExampleComponentOperationDefinitions1")
+          |    val context = Record.data("key" -> "value")
+          |    val present = Request.ofOperation("health").copy(properties = List(Property("context", context, None)))
+          |    val absent = Request.ofOperation("health")
+          |    val invalid = present.copy(properties = present.properties ++ present.properties)
+          |    assert(HealthOperation.specification.request.parameters.size == 1)
+          |    val query = HealthQuery.create(present).take
+          |    assert(query.record == present.toRecord)
+          |    assert(HealthOperation.createOperationRequest(absent).take.record == absent.toRecord)
+          |    assert(!HealthQuery.create(invalid).isSuccess)
+          |    val payload = Json.arr(Json.fromString("one"), Json.fromInt(2))
+          |    val command: Factory = SubmitOperation.createOperationRequest(Request.ofOperation("submit")
+          |      .copy(properties = List(Property("payload", payload, None)))).take
+          |    assert(command.payload == payload)
+          |    assert(command.createCall(ActionCall.Core(command, null, None, None)).isInstanceOf[SubmitActionCall])
+          |    var queryFactoryCalled = false
+          |    var commandFactoryCalled = false
+          |    val fixtureFactory = new ExampleComponent.Factory {
+          |      override val Submission = new ExampleComponent.SubmissionServiceFactory {
+          |        override val operations1 = new ExampleComponentSubmissionServiceReaderOperations1_2.Factory {
+          |          override def createHealthActionCall(core: ActionCall.Core, action: HealthQuery): HealthActionCall = {
+          |            queryFactoryCalled = true
+          |            super.createHealthActionCall(core, action)
+          |          }
+          |        }
+          |        override val operations2 = new ExampleComponentSubmissionServiceWriterOperations2_2.Factory_2 {
+          |          override def createSubmitActionCall(core: ActionCall.Core, action: Factory): SubmitActionCall = {
+          |            commandFactoryCalled = true
+          |            super.createSubmitActionCall(core, action)
+          |          }
+          |        }
+          |      }
+          |    }
+          |    val component = new ExampleComponent() {
+          |      override def factoryOption: Option[Component.Factory] = Some(fixtureFactory)
+          |    }
+          |    assert(query.createCall(ActionCall.Core(query, null, Some(component), None)).isInstanceOf[HealthActionCall])
+          |    assert(command.createCall(ActionCall.Core(command, null, Some(component), None)).isInstanceOf[SubmitActionCall])
+          |    assert(queryFactoryCalled && commandFactoryCalled)
+          |    val owners = Vector(classOf[HealthQuery], classOf[Factory]).map(_.getName)
+          |    assert(owners(0).contains("ReaderOperations1_2$"))
+          |    assert(owners(1).contains("WriterOperations2_2$"))
+          |  }
+          |}
+          |""".stripMargin, authoredValues = authoredValues, authoredStateMachines = Vector(stateMachine))
       }
 
       "retain the existing entity update family even under matching COMMAND_VALUE metadata" in {
@@ -414,6 +485,46 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
           Vector(TypeName.Structured(MBuiltinStructuredDataType.Json))
       }
     }
+  }
+
+  private def _compile_fixture(
+    component: MDomainComponent,
+    declarations: Vector[MObject],
+    main: String,
+    source: String,
+    authoredValues: Vector[MDomainValue] = Vector.empty,
+    authoredStateMachines: Vector[MStateMachine] = Vector.empty
+  ): Unit = {
+    val evidence = sys.env.get("NICT_QUERY_SCALA3_EVIDENCE_ROOT")
+    assume(evidence.nonEmpty, "The native validation selects the generated action runtime fixture.")
+    val toolClasspath = _fixture_classpath("NICT_QUERY_SCALA3_TOOL_CLASSPATH_FILE")
+    val runtimeClasspath = _fixture_classpath("NICT_QUERY_SCALA3_RUNTIME_CLASSPATH_FILE")
+    val root = Files.createDirectories(Paths.get(evidence.get).toAbsolutePath.normalize)
+    val run = Files.createTempDirectory(root, main + "-")
+    val registered = ScalaModel.Context.fromObjects(declarations ++ authoredValues ++ authoredStateMachines :+ component)
+    val context = ScalaModel.Context.Default(componentNamespace = Some("org.example"), componentLocalId = Some("Example"),
+      declaredTypeRegistry = registered.declaredTypeRegistry)
+    val componentSources = new Scala3ComponentFamilyGenerator(context).generate(component).take.slots
+    val valueGenerator = new Scala3ValueFamilyGenerator(context)
+    val stateMachineGenerator = new Scala3StateMachineFamilyGenerator(context)
+    val sources = componentSources ++ authoredValues.flatMap(valueGenerator.generate(_).take.slots) ++
+      authoredStateMachines.flatMap(stateMachineGenerator.generate(_).take.slots)
+    sources.map(_.path).distinct.size shouldBe sources.size
+    val sourceRoot = Files.createDirectories(run.resolve("sources"))
+    val paths = sources.map { slot =>
+      val path = sourceRoot.resolve(slot.path).normalize
+      require(path.startsWith(sourceRoot))
+      Files.createDirectories(path.getParent)
+      Files.write(path, slot.content.getBytes(UTF_8))
+      path
+    }
+    val fixture = sourceRoot.resolve(main + ".scala")
+    Files.write(fixture, source.getBytes(UTF_8))
+    val classes = Files.createDirectories(run.resolve("classes"))
+    _fixture_java(toolClasspath, "dotty.tools.dotc.Main", Vector("-classpath", runtimeClasspath,
+      "-d", classes.toString) ++ paths.map(_.toString) :+ fixture.toString, run.resolve("compile.log"))
+    _fixture_java(runtimeClasspath + java.io.File.pathSeparator + classes, main, Vector.empty, run.resolve("run.log"))
+    info("Generated action evidence: " + run)
   }
 
   private def _fixture_classpath(variable: String): String = {

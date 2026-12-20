@@ -24,6 +24,8 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     case m: SComponent => Some(m)
     case _ => None
   }
+  private lazy val _component_processor = _component.map(new ComponentProcessor(_))
+  private val _operation_definition_type = "org.goldenport.cncf.operation.CmlOperationDefinition"
 
   protected val service_vector: Vector[SService] = _component match {
     case Some(s) => s.services.toVector
@@ -53,7 +55,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
           _ <- _aggregate_definitions_method(s.aggregateDefinitions)
           _ <- _view_definitions_method(s.viewDefinitions)
           _ <- _relationship_definitions_method(s.relationshipDefinitions)
-          _ <- _operation_definitions_method(s.operationDefinitions)
+          _ <- _operation_definitions_method(s)
           _ <- _component_definitions_method(s.componentDefinitions)
           _ <- _subsystem_definitions_method(s.subsystemDefinitions)
           _ <- _component_api_class_part(s)
@@ -598,39 +600,54 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     }
 
   private def _operation_definitions_method(
-    defs: Vector[SComponent.OperationDefinition]
-  ): GenM[Unit] =
+    component: SComponent
+  ): GenM[Unit] = {
+    val defs = component.operationDefinitions
+    val shards = _component_processor.toVector.flatMap(_.metadataShards)
+    val signature = s"override def operationDefinitions: Vector[${_operation_definition_type}] ="
     if (defs.isEmpty) {
-      println("override def operationDefinitions: Vector[org.goldenport.cncf.operation.CmlOperationDefinition] = Vector.empty")
-    } else if (defs.lengthCompare(24) <= 0) {
+      println(s"$signature Vector.empty")
+    } else if (shards.isEmpty) {
       for {
-        _ <- println("override def operationDefinitions: Vector[org.goldenport.cncf.operation.CmlOperationDefinition] = Vector(")
+        _ <- println(s"$signature Vector(")
         _ <- indent
         _ <- _operation_definition_exprs(defs)
         _ <- outdent
         _ <- println(")")
       } yield ()
     } else {
-      val chunks = defs.grouped(24).toVector
-      val names = chunks.indices.map(i => s"_operation_definitions_part_${i}").toVector
       for {
-        _ <- println("override def operationDefinitions: Vector[org.goldenport.cncf.operation.CmlOperationDefinition] =")
+        _ <- println(signature)
         _ <- indent
-        _ <- println(names.mkString(" ++ "))
+        _ <- println("Vector(")
+        _ <- indent
+        _ <- _comma_separated_lines(shards.map { case (name, _) => s"$name.definitions" })
         _ <- outdent
-        _ <- chunks.zipWithIndex.foldLeft(unit) { case (z, (chunk, index)) =>
-          z.flatMap { _ =>
-            for {
-              _ <- println(s"private def ${names(index)}: Vector[org.goldenport.cncf.operation.CmlOperationDefinition] = Vector(")
-              _ <- indent
-              _ <- _operation_definition_exprs(chunk)
-              _ <- outdent
-              _ <- println(")")
-            } yield ()
-          }
-        }
+        _ <- println(").flatten")
+        _ <- outdent
       } yield ()
     }
+  }
+
+  private def _comma_separated_lines(lines: Vector[String]): GenM[Unit] =
+    lines.zipWithIndex.traverse_ { case (line, index) =>
+      println(if (index + 1 == lines.size) line else line + ",")
+    }
+
+  private def _operation_definition_shards(processor: ComponentProcessor): Vector[(String, GenM[Unit])] = {
+    val scope = processor.component.packageName.name.split('.').lastOption.filter(_.nonEmpty)
+      .map(name => s"private[$name] ").getOrElse("")
+    processor.metadataShards.map { case (name, definitions) =>
+      name -> block(s"${scope}object $name") {
+        for {
+          _ <- block(s"def definitions: Vector[${_operation_definition_type}] = Vector(") {
+            _operation_definition_exprs(definitions)
+          }
+          _ <- println(")")
+        } yield ()
+      }
+    }
+  }
 
   private def _operation_definition_exprs(
     defs: Vector[SComponent.OperationDefinition]
@@ -1833,15 +1850,52 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 
   protected final def component_object_part(
   ): GenM[Unit] =
-    _component match {
-      case Some(s) => new ComponentProcessor(s).serviceObjectPart()
-      case None => unit
+    _component_processor.fold(unit)(_.serviceObjectPart())
+
+  protected final def component_package_parts: Vector[(String, GenM[Unit])] =
+    _component_processor.toVector.flatMap { processor =>
+      processor.servicePackageParts() ++ _operation_definition_shards(processor)
     }
+
+  private def _available_generated_name(base: String, occupied: String => Boolean): String =
+    (Iterator(base) ++ Iterator.from(2).map(i => s"${base}_$i")).find(name => !occupied(name)).get
 
   class ComponentProcessor(
     val component: SComponent
   ) extends SComponent.Processor {
     import ComponentProcessor._
+    import ComponentEntityOperationsPart.Shard
+
+    private lazy val _package_shards = {
+      val pkg = component.packageName.name
+      val generated = scala.collection.mutable.Set(component.className.name)
+      def reserve(base: String): String = {
+        val name = _available_generated_name(base, candidate => {
+          val qualified = if (pkg.isEmpty) candidate else s"$pkg.$candidate"
+          generated.contains(candidate) ||
+            scala_context.declaredTypeRegistry.containsQualifiedObject(qualified)
+        })
+        generated += name
+        name
+      }
+
+      val operationShards = if (ComponentEntityOperationsPart.needsOperationShards(component))
+        services.filter(_.methods.nonEmpty).map { service =>
+          service.serviceName -> ComponentEntityOperationsPart.operationShards(
+            component, service, service_object_name(service), _operation_model_definition)
+            .map(shard => shard.copy(name = reserve(shard.name)))
+        }.toMap
+      else
+        Map.empty[String, Vector[Shard]]
+      val metadataShards = ComponentEntityOperationsPart.metadataShards(component).map { case (name, definitions) =>
+        reserve(name) -> definitions
+      }
+      (operationShards, metadataShards)
+    }
+
+    private def _shards = _package_shards._1
+
+    def metadataShards: Vector[(String, Vector[SComponent.OperationDefinition])] = _package_shards._2
 
     def serviceObjectPart(): GenM[Unit] = {
       for {
@@ -1849,6 +1903,13 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
         _ <- _factory(ds)
       } yield ()
     }
+
+    def servicePackageParts(): Vector[(String, GenM[Unit])] =
+      services.toVector.flatMap { service =>
+        _shards.getOrElse(service.serviceName, Vector.empty).map { shard =>
+          shard.name -> _operation_shard(service, shard)
+        }
+      }
 
     private def _factory(actioncalldescs: ActionCallDescriptorCollection): GenM[Unit] = {
       val servicedefs = services.filter(_.methods.nonEmpty).map(service_object_name)
@@ -1890,9 +1951,15 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
         _ <- _aggregate_factory_methods
         _ <- separator
         _ <- actioncalldescs.setup
+        _ <- services.filter(service => _shards.contains(service.serviceName)).traverse_ { service =>
+          println(s"val ${service_name(service)} = ${service_object_name(service)}Factory()")
+        }
         _ <- outdent
         _ <- println(s"}")
         _ <- actioncalldescs.define
+        _ <- services.traverse_ { service =>
+          _shards.get(service.serviceName).fold(unit)(_sharded_service_factory(service, _))
+        }
       } yield ()
     }
 
@@ -1953,7 +2020,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     private def _service(service: SService): GenM[ActionCallDescriptorCollection] = {
       val servicename = service_name(service)
       val serviceobjectname = service_object_name(service)
-      val ops = service.methods.map(operation_object_name)
+      val shards = _shards.getOrElse(servicename, Vector.empty)
       for {
         _ <- _comment(service.description)
         ds <- blockR(s"object ${serviceobjectname} extends ServiceDefinition {") {
@@ -1965,31 +2032,81 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
                 block("def useCaseRecords: Vector[Record] =") {
                   println(_use_case_vector_expr(service.useCases))
                 }
-            _ <- block(s"""val specification = ServiceDefinition.Specification.Builder("${servicename}")${_description_builder_suffix(service.description)}.""") {
-              for {
-                _ <- ops.toList match {
-                  case Nil => println("build()")
-                  case x :: xs => for {
-                    _ <- block("operation(") {
-                      println(x)
-                    }
-                    _ <- xs.traverse(x =>
-                      block(").operation(") {
-                        println(x)
-                      }
-                    )
-                    _ <- println(s").build()")
-                  } yield ()
-                }
-              } yield ()
-            }
-            ds <- service.methods.map(_.copy(serviceName = Some(service.serviceName))).traverse(_operation(servicename))
+            _ <- _service_specification(service, shards)
+            ds <- if (shards.nonEmpty) unit.map(_ => Vector.empty[ActionCallDescriptor])
+              else service.methods.map(_.copy(serviceName = Some(servicename))).traverse(_operation(servicename))
           } yield ds
         }
-      } yield ActionCallDescriptorCollection(servicename, serviceobjectname, ds)
+      } yield if (shards.nonEmpty) ActionCallDescriptorCollection.empty
+        else ActionCallDescriptorCollection(servicename, serviceobjectname, ds)
     }
 
-    private def _operation(servicename: String)(op: SMethod): GenM[ActionCallDescriptor] = {
+    private def _service_specification(service: SService, shards: Vector[Shard]): GenM[Unit] = {
+      val name = _string_literal(service_name(service))
+      val builder = s"ServiceDefinition.Specification.Builder($name)${_description_builder_suffix(service.description)}"
+      block("val specification = {") {
+        for {
+          _ <- if (shards.isEmpty) {
+            for {
+              _ <- block("val operations = Vector[OperationDefinition](") {
+                _comma_separated_lines(service.methods.map(operation_object_name))
+              }
+              _ <- println(")")
+            } yield ()
+          } else {
+            for {
+              _ <- block("val operations = Vector(") {
+                _comma_separated_lines(shards.map(shard => s"${shard.name}.operations"))
+              }
+              _ <- println(").flatten.sortBy(_._1).map(_._2)")
+            } yield ()
+          }
+          _ <- println(s"operations.foldLeft($builder) { (builder, operation) =>")
+          _ <- indent
+          _ <- println("builder.operation(operation)")
+          _ <- outdent
+          _ <- println("}.build()")
+        } yield ()
+      }
+    }
+
+    private def _operation_shard(service: SService, shard: Shard): GenM[Unit] =
+      block(s"object ${shard.name}") {
+        for {
+          _ <- println(s"import ${component_class_name}.*")
+          _ <- separator
+          _ <- block("def operations: Vector[(Int, OperationDefinition)] = Vector(") {
+            _comma_separated_lines(shard.operations.map { case (method, index) =>
+              s"($index, ${operation_object_name(method)})"
+            })
+          }
+          _ <- println(")")
+          descriptors <- shard.operations.traverse { case (method, _) =>
+            _operation(s"${service_name(service)}.${shard.factoryMember}")(method)
+          }
+          _ <- separator
+          _ <- block(s"class ${_operation_shard_factory_name(shard)}()") {
+            descriptors.traverse_(_.method)
+          }
+        } yield ()
+      }
+
+    private def _operation_shard_factory_name(shard: Shard): String = {
+      val occupied = shard.operations.flatMap { case (method, _) =>
+        Vector(operation_object_name(method), _action_value_class_name(method), action_call_class_name(method))
+      }.toSet
+      _available_generated_name("Factory", occupied.contains)
+    }
+
+    private def _sharded_service_factory(service: SService, shards: Vector[Shard]): GenM[Unit] =
+      block(s"class ${service_object_name(service)}Factory()") {
+        shards.traverse_ { shard =>
+          val factory = s"${shard.name}.${_operation_shard_factory_name(shard)}"
+          println(s"val ${shard.factoryMember}: $factory = $factory()")
+        }
+      }
+
+    private def _operation(factory: String)(op: SMethod): GenM[ActionCallDescriptor] = {
       val operationobject = operation_object_name(op)
       val operationname = operation_name(op)
       val actionclassname = _action_value_class_name(op)
@@ -2029,7 +2146,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
             }
           } yield ()
         }
-        _ <- _action(servicename, op)
+        _ <- _action(factory, op)
         ds <- _action_call(op)
       } yield ds
     }
@@ -2280,7 +2397,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
         case other => s"""org.goldenport.schema.DataType.Named(${_string_literal(other)})"""
       }
 
-    private def _action(servicename: String, op: SMethod): GenM[Unit] = {
+    private def _action(factory: String, op: SMethod): GenM[Unit] = {
       val actionclassname = _action_value_class_name(op)
       val actioncallclassname = action_call_class_name(op)
       val factorymethodname = s"create${actioncallclassname}"
@@ -2311,7 +2428,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
             for {
               _ <- block(s"core.getFactory[${component_factory_class_name}] match") {
                 for {
-                  _ <- println(s"case Some(s) => s.${servicename}.${factorymethodname}(core, this)")
+                  _ <- println(s"case Some(s) => s.${factory}.${factorymethodname}(core, this)")
                   _ <- println(s"case None => ${actioncallclassname}(core, this)")
                 } yield ()
               }
@@ -2629,6 +2746,9 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
     private def _is_unit_output(p: String): Boolean =
       Option(p).getOrElse("").split('.').lastOption.exists(_.equalsIgnoreCase("unit"))
 
+    private lazy val _operation_definitions_by_marker =
+      component.operationDefinitions.groupBy(definition => _normalize_operation_marker(definition.name))
+
     private def _operation_model_definition(
       op: SMethod
     ): Option[SComponent.OperationDefinition] = {
@@ -2636,10 +2756,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
         _normalize_operation_marker(op.name.name),
         _normalize_operation_marker(operation_name(op))
       ).filter(_.nonEmpty)
-      val candidates = _component.toVector.flatMap(_.componentCore.operationDefinitions).filter { definition =>
-        val defname = _normalize_operation_marker(definition.name)
-        opmarkers.contains(defname)
-      }
+      val candidates = opmarkers.toVector.flatMap(marker => _operation_definitions_by_marker.getOrElse(marker, Vector.empty))
       val qualified = op.serviceName.toVector.flatMap { owner =>
         candidates.filter(_.serviceName.exists(name => _normalize_service_owner(name) == _normalize_service_owner(owner)))
       }

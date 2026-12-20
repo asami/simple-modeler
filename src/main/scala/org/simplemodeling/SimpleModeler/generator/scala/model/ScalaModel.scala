@@ -167,6 +167,9 @@ object ScalaModel {
     private val _object_by_qualified_name: Map[String, MObject],
     private val _object_by_name: Map[String, Vector[MObject]]
   ) {
+    def containsQualifiedObject(qualifiedName: String): Boolean =
+      _object_by_qualified_name.contains(qualifiedName)
+
     def resolveObject(ref: MObjectRef, scope: MObject): Option[MObject] =
       _resolve_by_qualified_name(scope.packageName, ref.objectName).
         orElse(_resolve_by_qualified_name(ref.packageName, ref.objectName)).

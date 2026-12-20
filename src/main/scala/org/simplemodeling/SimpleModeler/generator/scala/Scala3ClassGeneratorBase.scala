@@ -123,11 +123,30 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       _ <- separator
       _ <- section_object
       s <- build
+      additional <- _component_package_sources
     } yield {
       val pkgpath = clazz.packageName.toPathName
       val path = s"${pkgpath}/${clazz.className.name}.scala"
-      SourceArtifacts.create(path, s)
+      SourceArtifacts.create(path, s) + additional
     }
+
+  private def _component_package_sources: GenM[SourceArtifacts] =
+    component_package_parts.traverse { case (name, part) =>
+      val source = for {
+        _ <- section_package
+        _ <- separator
+        _ <- section_import
+        _ <- separator
+        _ <- part
+        s <- build
+      } yield SourceArtifacts.Slot(s"${clazz.packageName.toPathName}/$name.scala", s)
+      val isolated: GenM[SourceArtifacts.Slot] = ReaderWriterStateT { (config, state) =>
+        source.run(config, state.copy(indent = 0, output = Output.empty)).map { case (record, slot, _) =>
+          (record, slot, state)
+        }
+      }
+      isolated
+    }.map(SourceArtifacts(_))
 
   protected def section_package: GenM[Unit] =
     for {
