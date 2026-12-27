@@ -7,7 +7,8 @@ import org.simplemodeling.model._
 
 /*
  * @since   Jul. 12, 2026
- * @version Oct. 21, 2026
+ *  version Oct. 21, 2026
+ * @version Dec. 27, 2026
  * @author  ASAMI, Tomoharu
  */
 object ComponentApiContractMetadata {
