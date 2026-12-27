@@ -3,7 +3,7 @@ package org.simplemodeling.SimpleModeler.generator.scala
 import scalaz._, Scalaz._
 import model._
 import Generator.{State => GState, _}
-import org.simplemodeling.model.MComponent
+import org.simplemodeling.model.{MComponent, MNominalDataType, MPowertype}
 import org.simplemodeling.SimpleModeler.generator.scala.Generator.GenM
 import org.simplemodeling.SimpleModeler.generator.scala.Scala3ClassGeneratorBase.ClassKind
 import org.simplemodeling.SimpleModeler.transformer.scala.ScalaModelTransformer.Purpose
@@ -16,7 +16,8 @@ import org.simplemodeling.SimpleModeler.transformer.scala.ScalaModelTransformer.
  *  version Jun. 27, 2026
  *  version Jul. 25, 2026
  *  version Aug. 14, 2026
- * @version Oct. 31, 2026
+ *  version Oct. 31, 2026
+ * @version Dec. 27, 2026
  * @author  ASAMI, Tomoharu
  */
 trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
@@ -2324,8 +2325,12 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 
     private def _action_parameter_type_name(tpe: TypeName): String = tpe match {
       case TypeName.Container(container, leaf)
-          if container.fullName == "cats.data.NonEmptyVector" && _is_named_structured_leaf(leaf) =>
+          if container.fullName == "cats.data.NonEmptyVector" =>
         s"cats.data.NonEmptyVector[${leaf.fullName}]"
+      case TypeName.Container(container, leaf) =>
+        s"${_action_parameter_type_name(container)}[${_action_parameter_type_name(leaf)}]"
+      case TypeName.Plain(pkg, _, _) if pkg.name.startsWith("java.") =>
+        tpe.fullName
       case _ => typename_relative_name(tpe)
     }
 
@@ -2464,14 +2469,17 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
       paramtype: TypeName,
       namedstructured: Boolean
     ): String = paramtype match {
-      case leaf if namedstructured && _is_named_structured_leaf(leaf) =>
-        s"""Consequence.successOrRecordNotFound[${leaf.fullName}]("${paramname}", request.toRecord)"""
-      case TypeName.Container(container, leaf) if namedstructured && _is_named_structured_leaf(leaf) && container.name == "Option" =>
+      case TypeName.Container(container, leaf)
+          if namedstructured && container.name == "Option" && _has_keyed_request_reader(leaf) =>
         s"""request.toRecord.getAsC[${leaf.fullName}]("${paramname}")"""
-      case TypeName.Container(container, leaf) if namedstructured && _is_named_structured_leaf(leaf) && container.name == "Vector" =>
+      case TypeName.Container(container, leaf)
+          if namedstructured && container.name == "Vector" && _has_keyed_request_reader(leaf) =>
         s"""request.toRecord.getAsC[scala.Vector[${leaf.fullName}]]("${paramname}").map(_.getOrElse(Vector.empty))"""
-      case TypeName.Container(container, leaf) if namedstructured && _is_named_structured_leaf(leaf) && container.name == "NonEmptyVector" =>
-        s"""Consequence.successOrRecordNotFound[cats.data.NonEmptyVector[${leaf.fullName}]]("${paramname}", request.toRecord)"""
+      case TypeName.Container(container, leaf)
+          if namedstructured && container.fullName == "cats.data.NonEmptyVector" && _has_keyed_request_reader(leaf) =>
+        s"""Consequence.successOrRecordNotFound[${paramtype.fullName}]("${paramname}", request.toRecord)"""
+      case m if namedstructured && _has_keyed_request_reader(m) =>
+        s"""Consequence.successOrRecordNotFound[${m.fullName}]("${paramname}", request.toRecord)"""
       case m if m.fullName == "org.goldenport.record.Record" =>
         "Consequence.success(request.toRecord)"
       case m if m.fullName.startsWith("org.goldenport.cncf.directive.Query") =>
@@ -2496,10 +2504,18 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
         s"${paramtype.fullName}.createC(request.toRecord)"
     }
 
-    private def _is_named_structured_leaf(tpe: TypeName): Boolean = tpe match {
-      case TypeName.Structured(org.simplemodeling.model.MBuiltinStructuredDataType.Json) => true
-      case TypeName.Structured(org.simplemodeling.model.MBuiltinStructuredDataType.SemiStructuredData) => true
-      case leaf if leaf.fullName == "org.goldenport.record.Record" => true
+    private def _has_keyed_request_reader(tpe: TypeName): Boolean = tpe match {
+      case _: TypeName.Structured => true
+      case m if m.isPrimitive || _is_single_value_request_type(m) => true
+      case m if m.fullName.startsWith("org.goldenport.cncf.directive.Query") => false
+      case m if m.isPlatform => true
+      case m if m.fullName == "java.net.URI" || m.fullName == "java.time.Instant" => true
+      case m: TypeName.Plain =>
+        scala_context.resolveDeclaredType(m.fullName, m.packageName.name).exists {
+          case value: MNominalDataType => value.qualifiedName == m.fullName
+          case value: MPowertype => value.qualifiedName == m.fullName
+          case _ => false
+        }
       case _ => false
     }
 

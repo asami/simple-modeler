@@ -19,7 +19,7 @@ import org.simplemodeling.SimpleModeler.transformers.scala.ComponentScalaModelTr
 
 /*
  * @since   Oct. 19, 2026
- * @version Oct. 19, 2026
+ * @version Dec. 27, 2026
  */
 final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "Ordinary domain value operation inputs" should {
@@ -121,6 +121,30 @@ final class ValueInputOperationProjectionSpec extends AnyWordSpec with Matchers 
         _action_fields(_action_declaration(source, "SelectedInput")) shouldBe
           Vector("request" -> "Request", "message" -> "String")
         source should not include "SelectedInput.createC(request.toRecord)"
+      }
+
+      "qualify JVM types and read each named command field by key" in {
+        Given("two optional JVM types and two fields with the same nominal type")
+        val account = MNominalDataType(Description.name("AccountId"), MPackageRef("example.datatype"),
+          MDataType.string.datatype, Nil)
+        val accounttype = MObjectAttributeType(account.toObjectRef)
+        val input = _value("SelectedInput", List(
+          _attribute("uri", MObjectAttributeType(MObjectRef.create("java.net.URI")), MZeroOne),
+          _attribute("instant", MObjectAttributeType(MObjectRef.create("java.time.Instant")), MZeroOne),
+          _attribute("senderId", accounttype, MZeroOne),
+          _attribute("recipientId", accounttype, MOne)))
+        val component = _component(_command(input), input.name, "COMMAND_VALUE", _fields(input.attributes))
+
+        When("the component generator emits the action and its companion")
+        val (_, source) = _generate(component, Vector(input, account))
+
+        Then("the action has resolvable JVM types and the companion selects the correct key and cardinality")
+        _action_fields(_action_declaration(source, input.name)) should contain allOf (
+          "uri" -> "Option[java.net.URI]", "instant" -> "Option[java.time.Instant]")
+        source should include ("""uri <- request.toRecord.getAsC[java.net.URI]("uri")""")
+        source should include ("""instant <- request.toRecord.getAsC[java.time.Instant]("instant")""")
+        source should include ("""senderId <- request.toRecord.getAsC[example.datatype.AccountId]("senderId")""")
+        source should include ("""recipientId <- Consequence.successOrRecordNotFound[example.datatype.AccountId]("recipientId", request.toRecord)""")
       }
 
       "keep custom Json and Record value names independent of structured datatype identity" in {
