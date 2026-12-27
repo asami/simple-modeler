@@ -7,7 +7,8 @@ import org.simplemodeling.model._
 
 /*
  * @since   Jul. 12, 2026
- * @version Oct. 21, 2026
+ *  version Oct. 21, 2026
+ * @version Dec. 27, 2026
  * @author  ASAMI, Tomoharu
  */
 object ComponentApiContractMetadata {
@@ -277,6 +278,9 @@ object ComponentApiContractMetadata {
     objects: Vector[MObject]
   ): Option[String] =
     attribute.attributeType match {
+      case MBuiltinStructuredDataType.SemiStructuredData => None
+      case reference: MObjectAttributeType if reference.name == "Record" =>
+        objects.find(_.qualifiedName == s"${reference.ref.packageName}.${reference.ref.objectName}").map(_.qualifiedName)
       case datatype: MDataType =>
         val name = datatype.name
         if (objects.exists(x => x.name == name || x.qualifiedName == name)) Some(name) else None
@@ -289,6 +293,10 @@ object ComponentApiContractMetadata {
     objects: Vector[MObject]
   ): PublicAttribute = {
     val typename = attribute.attributeType match {
+      case MBuiltinStructuredDataType.SemiStructuredData => "Record"
+      case reference: MObjectAttributeType if reference.name == "Record" =>
+        objects.find(_.qualifiedName == s"${reference.ref.packageName}.${reference.ref.objectName}")
+          .map(_generated_object_type(component, _)).getOrElse(reference.name)
       case datatype: MDataType =>
         _public_attribute_reference(attribute, objects).flatMap { reference =>
           _resolve_object(component, reference, objects) match {

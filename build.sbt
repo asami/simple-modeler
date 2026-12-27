@@ -4,7 +4,7 @@ name := "simplemodeler"
 
 organization := "org.simplemodeling"
 
-version := "1.1.28"
+version := "1.1.30"
 
 scalaVersion := "2.12.18"
 // crossScalaVersions := Seq("2.10.39.2", "2.9.1")
@@ -165,8 +165,8 @@ lazy val nestedValueCodecs = (project in file("src/test/fixtures/nested-value-co
       "io.circe" %% "circe-core" % "0.14.3",
       "io.circe" %% "circe-generic" % "0.14.3",
       "io.circe" %% "circe-parser" % "0.14.3",
-      "org.goldenport" %% "goldenport-cncf" % "0.5.3-SNAPSHOT",
-      "org.simplemodeling" %% "simplemodeling-model" % "0.2.2-SNAPSHOT",
+      "org.goldenport" %% "goldenport-cncf" % "0.5.10",
+      "org.simplemodeling" %% "simplemodeling-model" % "0.2.2",
       "org.scalatest" %% "scalatest" % "3.2.19" % Test,
       "org.scalacheck" %% "scalacheck" % "1.19.0" % Test
     ),
