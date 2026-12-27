@@ -17,7 +17,7 @@ import org.simplemodeling.SimpleModeler.transformer.scala.ScalaModelTransformer.
  *  version Jul. 25, 2026
  *  version Aug. 14, 2026
  *  version Oct. 31, 2026
- * @version Dec. 27, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
@@ -2020,29 +2020,70 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
       val servicename = service_name(service)
       val serviceobjectname = service_object_name(service)
       val shards = _shards.getOrElse(servicename, Vector.empty)
+      val recordtype = if (shards.isEmpty) "Record" else "_root_.org.goldenport.record.Record"
+      val vectortype = if (shards.isEmpty) "Vector" else "_root_.scala.collection.immutable.Vector"
+      val componentowner = if (component.packageName.name.isEmpty) component_class_name
+        else s"_root_.${component.packageName.name}.$component_class_name"
       for {
         _ <- _comment(service.description)
         ds <- blockR(s"object ${serviceobjectname} extends ServiceDefinition {") {
           for {
             _ <-
               if (service.useCases.isEmpty)
-                println("def useCaseRecords: Vector[Record] = Vector.empty")
+                println(s"def useCaseRecords: $vectortype[$recordtype] = $vectortype.empty")
               else
-                block("def useCaseRecords: Vector[Record] =") {
-                  println(_use_case_vector_expr(service.useCases))
+                block(s"def useCaseRecords: $vectortype[$recordtype] =") {
+                  if (shards.isEmpty)
+                    println(_use_case_vector_expr(service.useCases))
+                  else
+                    println(s"$componentowner.${_sharded_service_use_cases_name(service)}.records")
                 }
             _ <- _service_specification(service, shards)
-            ds <- if (shards.nonEmpty) unit.map(_ => Vector.empty[ActionCallDescriptor])
+            ds <- if (shards.nonEmpty) _service_operation_aliases(shards).map(_ => Vector.empty[ActionCallDescriptor])
               else service.methods.map(_.copy(serviceName = Some(servicename))).traverse(_operation(servicename))
           } yield ds
         }
+        _ <- if (shards.nonEmpty && service.useCases.nonEmpty)
+          block(s"private object ${_sharded_service_use_cases_name(service)}") {
+            println(s"def records: Vector[Record] = ${_use_case_vector_expr(service.useCases)}")
+          }
+        else unit
       } yield if (shards.nonEmpty) ActionCallDescriptorCollection.empty
         else ActionCallDescriptorCollection(servicename, serviceobjectname, ds)
     }
 
+    private def _sharded_service_use_cases_name(service: SService): String =
+      _available_generated_name(s"${service_object_name(service)}UseCases",
+        services.map(service_object_name).toSet.contains)
+
+    private def _shard_reference(shard: Shard): String =
+      if (component.packageName.name.isEmpty) shard.name
+      else s"_root_.${component.packageName.name}.${shard.name}"
+
+    private def _service_operation_aliases(shards: Vector[Shard]): GenM[Unit] = {
+      val members = shards.map { shard =>
+        shard.operations.flatMap { case (method, _) =>
+          Vector(operation_object_name(method) -> false, _action_value_class_name(method) -> true,
+            action_call_class_name(method) -> true)
+        }
+      }
+      // Names shared by different operations remain available through their shards.
+      val unique = members.flatten.groupBy(_._1).collect { case (name, Vector(_)) => name }.toSet
+      shards.zip(members).traverse_ { case (shard, names) =>
+        val owner = _shard_reference(shard)
+        names.filter(x => unique(x._1)).traverse_[GenM] { case (name, istype) =>
+          for {
+            _ <- if (istype) println(s"type $name = $owner.$name") else unit
+            _ <- println(s"inline def $name: $owner.$name.type = $owner.$name")
+          } yield ()
+        }
+      }
+    }
+
     private def _service_specification(service: SService, shards: Vector[Shard]): GenM[Unit] = {
       val name = _string_literal(service_name(service))
-      val builder = s"ServiceDefinition.Specification.Builder($name)${_description_builder_suffix(service.description)}"
+      val builderowner = if (shards.isEmpty) "ServiceDefinition" else "_root_.org.goldenport.protocol.spec.ServiceDefinition"
+      val builder = s"$builderowner.Specification.Builder($name)${_description_builder_suffix(service.description)}"
       block("val specification = {") {
         for {
           _ <- if (shards.isEmpty) {
@@ -2054,8 +2095,8 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
             } yield ()
           } else {
             for {
-              _ <- block("val operations = Vector(") {
-                _comma_separated_lines(shards.map(shard => s"${shard.name}.operations"))
+              _ <- block("val operations = _root_.scala.collection.immutable.Vector(") {
+                _comma_separated_lines(shards.map(shard => s"${_shard_reference(shard)}.operations"))
               }
               _ <- println(").flatten.sortBy(_._1).map(_._2)")
             } yield ()
@@ -2081,7 +2122,7 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
           }
           _ <- println(")")
           descriptors <- shard.operations.traverse { case (method, _) =>
-            _operation(s"${service_name(service)}.${shard.factoryMember}")(method)
+            _operation(service_name(service))(method)
           }
           _ <- separator
           _ <- block(s"class ${_operation_shard_factory_name(shard)}()") {
@@ -2099,9 +2140,18 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
 
     private def _sharded_service_factory(service: SService, shards: Vector[Shard]): GenM[Unit] =
       block(s"class ${service_object_name(service)}Factory()") {
-        shards.traverse_ { shard =>
-          val factory = s"${shard.name}.${_operation_shard_factory_name(shard)}"
-          println(s"val ${shard.factoryMember}: $factory = $factory()")
+        shards.traverse_[GenM] { shard =>
+          val owner = _shard_reference(shard)
+          val factory = s"$owner.${_operation_shard_factory_name(shard)}"
+          for {
+            _ <- println(s"val ${shard.factoryMember}: $factory = $factory()")
+            _ <- shard.operations.traverse_ { case (method, _) =>
+              val action = _action_value_class_name(method)
+              val call = action_call_class_name(method)
+              val delegate = shard.factoryMember
+              println(s"def create$call(core: ActionCall.Core, action: $owner.$action): $owner.$call = $delegate.create$call(core, action)")
+            }
+          } yield ()
         }
       }
 
@@ -2446,6 +2496,8 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
         s"${_action_parameter_type_name(container)}[${_action_parameter_type_name(leaf)}]"
       case TypeName.Plain(pkg, _, _) if pkg.name.startsWith("java.") =>
         tpe.fullName
+      case m if _shards.nonEmpty && m.fullName == "org.goldenport.record.Record" =>
+        "_root_.org.goldenport.record.Record"
       case _ => typename_relative_name(tpe)
     }
 
@@ -2545,7 +2597,8 @@ trait ComponentPart[T <: SClassBase] { self: Scala3ClassGeneratorExecutor[T] =>
             _ <- block(s"${scope}def unsafeForTest(") {
               for {
                 _ <- println("request: Request,")
-                _ <- println(s"$paramname: Record")
+                _ <- if (_shards.isEmpty) println(s"$paramname: Record")
+                  else println(s"$paramname: _root_.org.goldenport.record.Record")
               } yield ()
             }
             _ <- block(s"): $actionclassname =") {

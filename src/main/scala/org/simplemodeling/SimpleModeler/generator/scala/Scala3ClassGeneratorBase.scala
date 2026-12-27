@@ -27,7 +27,8 @@ import Generator.{State => GState, _}
  *  version May. 26, 2026
  *  version Jun. 27, 2026
  *  version Jul. 28, 2026
- * @version Oct. 31, 2026
+ *  version Oct. 31, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 abstract class Scala3ClassGeneratorBase[T <: SClassBase](
@@ -1240,7 +1241,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       if (_is_simple_entity_parent)
         _to_data_store_simple_entity_properties ++ _to_data_store_direct_attributes
       else
-        attributes_vector.map(_to_data_store_attribute)
+        _root_store_attributes.map(_to_data_store_attribute)
     FoldTraverseUtil.intercalateTraverseWithEnd_(
       ps,
       println(", "),
@@ -1252,11 +1253,14 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
     !is_query && (is_update || is_entity_value)
   }
 
+  private def _root_store_attributes: Vector[Attribute] =
+    attributes_vector.filterNot(attribute => clazz.directive.compositionMemberNames(attribute.name.name))
+
   private def _logical_store_attributes: Vector[Attribute] = {
     if (_is_simple_entity_parent) {
-      attributes_vector.filterNot(p => _simple_object_attribute_names.contains(p.name.name))
+      _root_store_attributes.filterNot(p => _simple_object_attribute_names.contains(p.name.name))
     } else {
-      attributes_vector
+      _root_store_attributes
     }
   }
 
@@ -1471,7 +1475,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       print("\"", p._1, "\" -> ", p._3, "(", p._2, ")")
 
   private def _to_data_store_direct_attributes: Vector[(String, String, String)] =
-    attributes_vector.collect {
+    _root_store_attributes.collect {
       case p if !_simple_object_attribute_names.contains(p.name.name) =>
         val key = p.dbColumnName.getOrElse(p.name.name)
         (key, p.name.name, "_to_data_store_value")

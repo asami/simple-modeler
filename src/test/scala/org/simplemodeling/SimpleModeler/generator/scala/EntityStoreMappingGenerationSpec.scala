@@ -15,7 +15,8 @@ import org.simplemodeling.SimpleModeler.transformers.scala.{EntityValueReadScala
 
 /*
  * @since   Oct.  5, 2026
- * @version Oct. 31, 2026
+ *  version Oct. 31, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers with GivenWhenThen {
@@ -825,6 +826,84 @@ final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers w
       }
       Then("the existing framework collision boundary rejects each declaration")
       failures.foreach(_.getMessage should include("colliding framework field"))
+    }
+  }
+
+  "Aggregate composition storage" should {
+    "persist the root row independently of composed SimpleEntity members" in {
+      Given("a SimpleEntity root with a composed child and an ordinary collection")
+      val root = _entity(List(_attribute("labels", MDataType.string, MZeroMore)))
+      val parent = Some(MObjectRef.create("org.simplemodeling.model.SimpleEntity"))
+      val child = root.copy(description = Description.name("Snapshot"), base = parent,
+        attributes = List(_attribute("note", MDataType.string, MOne)))
+      val association = MAssociation(Designation("snapshots"), Description.empty, None,
+        child.toObjectRef, MAssociation.AggregateComposition, MZeroMore, Nil)
+      val aggregate = root.copy(base = parent, associations = List(association))
+      val context = ScalaModel.Context.fromObjects(Vector(aggregate, child))
+      val generator = new Scala3EntityFamilyGenerator(context)
+      When("the aggregate and its members are generated")
+      val products = Vector(aggregate, child).flatMap(generator.generate(_).take.slots)
+        .map(slot => slot.path -> slot.content).toMap
+
+      val source = _source(products, "/entity/aggregate/Proposal.scala")
+      Then("the row maps labels while snapshots remain available to the assembler")
+      _field(source, "labels") should include("EntityStoreFieldBinding.array")
+      source should not include "EntityStoreField(\"snapshots\""
+      source should include ("case \"snapshots\" =>")
+
+      Given("ordinary relations and a required aggregate member alongside the optional composed children")
+      val retained = List(
+        association.copy(designation = Designation("ordinary"), kind = MAssociation.Association),
+        association.copy(designation = Designation("legacyComposition"), kind = MAssociation.Composition),
+        association.copy(designation = Designation("shared"), kind = MAssociation.Aggregation),
+        association.copy(designation = Designation("requiredSnapshot"), multiplicity = MOne))
+      val compatibility = aggregate.copy(associations = association :: retained)
+      When("the compatibility aggregate is generated")
+      val compatproducts = generator.generate(compatibility).take.slots.map(slot => slot.path -> slot.content).toMap
+      val compatsource = _source(compatproducts, "/entity/aggregate/Proposal.scala")
+      Then("the ordinary relations and required aggregate member retain their row declarations")
+      retained.foreach(member => _field(compatsource, member.name) should include("EntityStoreFieldBinding.application"))
+
+      if (!GeneratedRuntimeSpecification.isConfigured && !java.lang.Boolean.getBoolean("textus.sm.generated-runtime.required"))
+        cancel("Composition source checks passed; Scala 3 runtime classpaths were not selected")
+      locally {
+        When("the generated root and child are compiled and exercised through the persistence APIs")
+        val probe = GeneratedRuntimeSpecification.compile(products, """
+          |import java.time.Instant
+          |import org.goldenport.cncf.entity.EntityPersistent
+          |import org.goldenport.record.Record
+          |import org.simplemodeling.model.datatype.EntityId
+          |import org.example.proposal.entity.Snapshot
+          |import org.example.proposal.entity.aggregate.Proposal
+          |object GeneratedCompositionProbe {
+          |  def check(): Boolean = {
+          |    val rootId = EntityId.restore("test", "composition", Proposal.collectionId, Instant.EPOCH, "root").TAKE
+          |    val childId = EntityId.restore("test", "composition", Snapshot.collectionId, Instant.EPOCH, "child").TAKE
+          |    val root = Proposal.createC(Record.dataAuto("id" -> rootId, "labels" -> Vector("first", "second"))).TAKE
+          |    val child = Snapshot.createC(Record.dataAuto("id" -> childId, "note" -> "child row")).TAKE
+          |    val assembled = Proposal.attach_member(root, "snapshots", Vector(child)).TAKE
+          |    val persistent = summon[EntityPersistent[Proposal]]
+          |    val logical = persistent.toLogicalStoreRecord(assembled).TAKE
+          |    val row = persistent.toStoreRecordC(Proposal.collectionId, assembled).TAKE
+          |    val restored = persistent.fromStoreRecordC(Proposal.collectionId, row).TAKE
+          |    val childPersistent = summon[EntityPersistent[Snapshot]]
+          |    val childRow = childPersistent.toStoreRecordC(Snapshot.collectionId, child).TAKE
+          |    val restoredChild = childPersistent.fromStoreRecordC(Snapshot.collectionId, childRow).TAKE
+          |    assembled.snapshots.map(_.id) == Vector(childId) &&
+          |      assembled.toRecord().getAny("snapshots").nonEmpty &&
+          |      logical.getAny("snapshots").isEmpty && row.getAny("snapshots").isEmpty &&
+          |      assembled.toDataStore().getAny("snapshots").isEmpty &&
+          |      restored.id == rootId && restored.labels == Vector("first", "second") && restored.snapshots.isEmpty &&
+          |      restoredChild.id == childId && restoredChild.note == "child row"
+          |  }
+          |}
+          |""".stripMargin, "GeneratedCompositionProbe")
+        try {
+          val restored = probe.invoke("check", Array.empty[Class[_]], Array.empty[AnyRef])
+          Then("assembly retains child identity and each row can be restored independently")
+          restored shouldBe true
+        } finally probe.close()
+      }
     }
   }
 

@@ -11,7 +11,8 @@ import org.simplemodeling.SimpleModeler.generator.scala.model._
  *  version Mar. 30, 2026
  *  version Apr.  2, 2026
  *  version May. 22, 2026
- * @version Jul. 25, 2026
+ *  version Jul. 25, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 class EntityValueAggregateScalaModelTransformer() extends EntityCaseClassScalaModelTransformer() {
@@ -35,7 +36,12 @@ class EntityValueAggregateScalaModelTransformer() extends EntityCaseClassScalaMo
   override protected def transform_entity(p: MEntity, purpose: Purpose): Consequence[Vector[SClassBase]] = Consequence {
     val subpkg = _aggregate_package(_aggregate_name(p))
     val core = to_entity_value_core(p, Some(subpkg))
-    Vector(SCaseClass(core.withEntityValue.withPurpose(purpose))).map(_normalize_parameters)
+    val compositions = p.associations.collect {
+      case association if association.kind == MAssociation.AggregateComposition && !association.multiplicity.isRequired =>
+        association.name
+    }.toSet
+    val aggregate = core.copy(directive = core.directive.copy(compositionMemberNames = compositions))
+    Vector(SCaseClass(aggregate.withEntityValue.withPurpose(purpose))).map(_normalize_parameters)
   }
 
   // Future: resolve aggregate name from model metadata.

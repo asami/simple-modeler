@@ -83,6 +83,15 @@ Persistent, Create and Update each emit their own complete ordinary-field
 `storeRowMapping`. Query has no declared-store mapping or new persistence hook.
 Read and query family generation retain their existing roles.
 
+Explicit aggregate composition slots whose multiplicity allows an empty member
+represent child entities with their own rows and identity. The aggregate
+assembler retains these slots for attachment, and the
+root's record API can represent the assembled aggregate. Root persistence
+excludes composition slots from the declared field mapping, logical store
+record and physical store projection. Required members retain their existing
+mapping until the assembler can construct the root with those members.
+Ordinary declared value fields and collections remain part of the root row.
+
 ## R2: Explicit bindings and compatible domains
 
 Each `EntityStoreField` contains both names, a canonical Core `ValueDomain`

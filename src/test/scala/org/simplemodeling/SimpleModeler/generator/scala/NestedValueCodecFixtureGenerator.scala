@@ -15,7 +15,7 @@ import org.simplemodeling.SimpleModeler.transformers.scala.ComponentScalaModelTr
 
 /*
  * @since   Nov.  8, 2026
- * @version Dec. 27, 2026
+ * @version Dec. 28, 2026
  */
 object NestedValueCodecFixtureGenerator {
   private val _package = "org.simplemodeling.generatedcodec.value"
@@ -89,17 +89,30 @@ object NestedValueCodecFixtureGenerator {
     val queryinput = _value("FindNotification", List(_attribute("metadata", recordtype, MZeroOne)))
       .copy(affiliation = affiliation)
     val query = MOperation.query("findNotification", ComponentPart.queryRecordParameters(queryinput), MResult.unit)
-    val service = MService(MPackage(pkg, MPackageRef.default, Vector.empty), "Notification", Seq(command, legacy, query))
+    val servicepkg = MPackage(pkg, MPackageRef.default, Vector.empty)
+    val fillers = Vector.tabulate(62)(index => MOperation.query(s"probe$index", List(MParameter.record), MResult.unit))
+    val service = MService(servicepkg, "Notification", Vector(command, legacy, query) ++ fillers)
+    val auditinput = _value("Record", List(_attribute("note", MDataType.string, MOne)))
+      .copy(affiliation = MPackageRef(pkg + ".audit"))
+    val annotate = MOperation.command("annotate", List(MParameter("record", auditinput)), MResult.unit)
+    val audit = MService(servicepkg, "Audit",
+      Vector(MOperation.query(command.name, List(MParameter.record), MResult.unit), annotate),
+      Description.name("Audit"), Vector(MComponent.UseCaseDefinition("Read notification history")))
     val component = MDomainComponent(Description.name("Notification"),
-      MObject.Core(affiliation, services = List(service)),
+      MObject.Core(affiliation, services = List(service, audit)),
       MComponent.Core(entities = Vector.empty, operationDefinitions = Vector(
-        MComponent.OperationDefinition(name = command.name, kind = "COMMAND", inputType = input.name,
+        MComponent.OperationDefinition(name = command.name, kind = "COMMAND", inputType = input.name, serviceName = Some("Notification"),
           outputType = "unit", inputValueKind = "COMMAND_VALUE", parameters = fields),
         MComponent.OperationDefinition(name = legacy.name, kind = "COMMAND", inputType = legacyinput.name,
           outputType = "unit", inputValueKind = "COMMAND_VALUE",
           parameters = Vector(MComponent.OperationField("payload", "LegacyPayload", multiplicity = "?"))),
         MComponent.OperationDefinition(name = query.name, kind = "QUERY", inputType = queryinput.name,
-          outputType = "unit", inputValueKind = "QUERY_VALUE", parameters = fields.filter(_.name == "metadata")))))
+          outputType = "unit", inputValueKind = "QUERY_VALUE", parameters = fields.filter(_.name == "metadata")),
+        MComponent.OperationDefinition(name = annotate.name, kind = "COMMAND", inputType = auditinput.name,
+          outputType = "unit", inputValueKind = "COMMAND_VALUE", serviceName = Some("Audit"),
+          parameters = Vector(MComponent.OperationField("note", "string")))) ++
+        fillers.map(operation => MComponent.OperationDefinition(name = operation.name, kind = "QUERY",
+          inputType = "record", outputType = "unit", inputValueKind = "RECORD", serviceName = Some("Notification")))))
     val context = ScalaModel.Context.withComponentIdentity(pkg, "Notification", None) {
       ScalaModel.Context.fromObjects(Vector(id, delivery, input, legacyinput, queryinput, component))
     }

@@ -2,6 +2,9 @@ package org.simplemodeling.generatedcodec
 
 import java.net.URI
 import java.time.Instant
+import org.goldenport.cncf.action.ActionCall
+import org.goldenport.cncf.component.Component
+import org.goldenport.cncf.context.ExecutionContext
 import org.goldenport.protocol.{Property, Request}
 import org.goldenport.record.Record
 import org.goldenport.schema.{DataType, Multiplicity}
@@ -9,11 +12,12 @@ import org.scalacheck.{Gen, Prop, Test}
 import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
-import org.simplemodeling.generatedcodec.notification.NotificationComponent.NotificationService
+import org.simplemodeling.generatedcodec.notification.NotificationComponent
+import org.simplemodeling.generatedcodec.notification.NotificationComponent.{AuditService, NotificationService}
 
 /*
  * @since   Dec. 27, 2026
- * @version Dec. 27, 2026
+ * @version Dec. 28, 2026
  */
 final class StructuredCommandDecodingSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   private val _required = List("channel" -> "email", "status" -> "queued")
@@ -23,6 +27,47 @@ final class StructuredCommandDecodingSpec extends AnyWordSpec with Matchers with
       properties = fields.map { case (name, value) => Property(name, value, None) })
 
   "Generated named command decoding" should {
+    "dispatch a sharded action through the existing service factory override" in {
+      Given("a factory written against the service's original action and ActionCall names")
+      import NotificationService.{CreateNotification, CreateNotificationActionCall, CreateNotificationOperation}
+      var called = false
+      val fixturefactory = new NotificationComponent.Factory {
+        override val Notification: NotificationComponent.NotificationServiceFactory =
+          new NotificationComponent.NotificationServiceFactory {
+            override def createCreateNotificationActionCall(
+              core: ActionCall.Core,
+              action: CreateNotification
+            ): CreateNotificationActionCall = {
+              called = true
+              super.createCreateNotificationActionCall(core, action)
+            }
+          }
+      }
+      val component = new NotificationComponent() {
+        override def factoryOption: Option[Component.Factory] = Some(fixturefactory)
+      }
+      val operation: CreateNotificationOperation.type = CreateNotificationOperation
+      val action: CreateNotification =
+        operation.createOperationRequest(_request("createNotification", _required)).TAKE
+      When("the action creates a call using the component factory")
+      val call = action.createCall(ActionCall.Core(action, ExecutionContext.create(), Some(component), None))
+      Then("the original override runs and the same-named audit operation remains distinct")
+      called shouldBe true
+      call shouldBe a[CreateNotificationActionCall]
+      operation.specification.request.parameters.map(_.name) should contain ("channel")
+      AuditService.CreateNotificationOperation.specification.request.parameters shouldBe empty
+      val auditrequest = _request("createNotification", Nil).copy(service = Some("Audit"))
+      val auditaction: AuditService.CreateNotificationQuery =
+        AuditService.CreateNotificationOperation.createOperationRequest(auditrequest).TAKE
+      auditaction.record shouldBe auditrequest.toRecord
+      AuditService.useCaseRecords.map(_.getString("name")) shouldBe Vector(Some("Read notification history"))
+      val annotation: AuditService.Record = AuditService.AnnotateOperation.createOperationRequest(
+        _request("annotate", List("note" -> "audit")).copy(service = Some("Audit"))).TAKE
+      annotation.note shouldBe "audit"
+      classOf[CreateNotification].getName should include ("NotificationServiceServiceOperations1")
+      NotificationService.operations.operations.toVector.size shouldBe 65
+    }
+
     "decode each value from its own request property" in {
       Given("distinct nominal IDs, timestamps and Records with shared field types")
       val samples = Gen.choose(1, 1000000)

@@ -1,5 +1,6 @@
 package org.simplemodeling.SimpleModeler.generator.scala
 
+import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.smartdox.Description
@@ -9,7 +10,11 @@ import org.simplemodeling.SimpleModeler.generator.SourceArtifacts
 import org.simplemodeling.SimpleModeler.generator.scala.model.ScalaModel
 import org.simplemodeling.SimpleModeler.generators.scala.Scala3ComponentFamilyGenerator
 
-final class ComponentEntityOperationsProjectionSpec extends AnyWordSpec with Matchers {
+/*
+ * @since   Dec. 20, 2026
+ * @version Dec. 28, 2026
+ */
+final class ComponentEntityOperationsProjectionSpec extends AnyWordSpec with Matchers with GivenWhenThen {
   "Component operation registration" should {
     "preserve the empty and single-operation factory behavior" in {
       val operations = Vector(_query("lookup"))
@@ -26,6 +31,7 @@ final class ComponentEntityOperationsProjectionSpec extends AnyWordSpec with Mat
     }
 
     "emit separate sources for entity operations and register interleaved operations in declaration order" in {
+      Given("interleaved operations belonging to distinct entities and to the service itself")
       val declared = Vector.tabulate(32) { i =>
         Vector(s"inspectAlpha$i" -> "Alpha", s"inspectBeta$i" -> "Beta")
       }.flatten
@@ -38,7 +44,9 @@ final class ComponentEntityOperationsProjectionSpec extends AnyWordSpec with Mat
         else definition.copy(entityNames = Vector(owner))
       }
 
+      When("the generator emits the component")
       val generated = _generate(methods.map(_query), definitions)
+      Then("the output is deterministic and preserves sharding, service paths and registration order")
       generated shouldBe _generate(methods.map(_query), definitions)
       val facade = _facade(generated)
       val alpha = _source(generated, "CapacityComponentEntityServiceAlphaOperations1.scala")
@@ -49,13 +57,14 @@ final class ComponentEntityOperationsProjectionSpec extends AnyWordSpec with Mat
       facade should include ("CapacityComponentEntityServiceServiceOperations3.operations")
       facade should include (".flatten.sortBy(_._1).map(_._2)")
       facade should include ("operations.foldLeft(")
-      facade should not include "LoadAlphaOperation"
-      facade should not include "DeleteBetaHardOperation"
-      facade should not include "createInspectAlpha0ActionCall"
+      facade should include ("inline def LoadAlphaOperation: _root_.capacity.CapacityComponentEntityServiceAlphaOperations1.LoadAlphaOperation.type")
+      facade should include ("inline def DeleteBetaHardOperation: _root_.capacity.CapacityComponentEntityServiceBetaOperations2.DeleteBetaHardOperation.type")
+      facade should include ("def createInspectAlpha0ActionCall(core: ActionCall.Core, action: _root_.capacity.CapacityComponentEntityServiceAlphaOperations1.InspectAlpha0Query)")
+      facade should not include "object LoadAlphaOperation extends OperationDefinition"
       facade should not include "CmlOperationDefinition("
       alpha should include ("object LoadAlphaOperation extends OperationDefinition")
       alpha should include ("object InspectAlpha0Operation extends OperationDefinition")
-      alpha should include ("case Some(s) => s.entity.operations1.createLoadAlphaActionCall(core, this)")
+      alpha should include ("case Some(s) => s.entity.createLoadAlphaActionCall(core, this)")
       alpha should not include "DeleteBetaHardOperation"
       beta should include ("object DeleteBetaHardOperation extends OperationDefinition")
       beta should include ("object InspectBeta0Operation extends OperationDefinition")
@@ -76,6 +85,26 @@ final class ComponentEntityOperationsProjectionSpec extends AnyWordSpec with Mat
         emittedMetadata.findAllMatchIn(source).map(_.group(1)).toVector
       }
       metadata shouldBe definitions.map(_.name)
+    }
+
+    "keep ambiguous action names available in their own shards" in {
+      Given("operations in different shards selecting the same action name")
+      val methods = Vector("readAlpha", "readBeta") ++ Vector.tabulate(63)(i => s"probe$i")
+      val definitions = Vector("Alpha", "Beta").map { owner =>
+        MComponent.OperationDefinition(s"read$owner", "QUERY", inputType = "SharedInput", outputType = "Record",
+          inputValueKind = "QUERY_VALUE", serviceName = Some("entity"), entityName = Some(owner))
+      }
+
+      When("the generator emits the service facade")
+      val generated = _generate(methods.map(_query), definitions)
+      val facade = _facade(generated)
+      val exports = facade.linesIterator.filter(_.trim.startsWith("inline def ")).mkString("\n")
+      Then("the facade exposes both operations while their actions remain shard-qualified")
+      exports should include ("ReadAlphaOperation")
+      exports should include ("ReadBetaOperation")
+      exports should not include "SharedInput"
+      facade should include ("action: _root_.capacity.CapacityComponentEntityServiceAlphaOperations1.SharedInput")
+      facade should include ("action: _root_.capacity.CapacityComponentEntityServiceBetaOperations2.SharedInput")
     }
   }
 

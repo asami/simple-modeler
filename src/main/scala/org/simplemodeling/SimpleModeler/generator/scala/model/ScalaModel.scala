@@ -29,7 +29,8 @@ import org.simplemodeling.SimpleModeler.generator.scala.Scala3ClassGeneratorBase
  *  version Jul. 25, 2026
  *  version Aug. 30, 2026
  *  version Sep.  2, 2026
- * @version Oct. 31, 2026
+ *  version Oct. 31, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 case class ScalaModel(
@@ -907,7 +908,8 @@ case class Directive(
   schemaAttributes: Vector[Attribute] = Vector.empty,
   derivedAttributes: Vector[Attribute] = Vector.empty,
   enumerationValues: Vector[Directive.EnumerationValue] = Vector.empty,
-  nominalScalar: Boolean = false
+  nominalScalar: Boolean = false,
+  compositionMemberNames: Set[String] = Set.empty
 ) {
   def isPlain: Boolean = purpose.fold(true)(_ == Purpose.Plain)
   def isCreate: Boolean = purpose.fold(false)(_ == Purpose.Create)

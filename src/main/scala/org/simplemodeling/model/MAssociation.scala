@@ -24,7 +24,8 @@ import org.simplemodeling.parser.SimpleModelParser
  *  version Jun. 17, 2020
  *  version Sep. 26, 2020
  *  version Jun. 20, 2021
- * @version Feb. 10, 2026
+ *  version Feb. 10, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 case class MAssociation(
@@ -60,6 +61,11 @@ object MAssociation {
   }
   case object Composition extends Kind { // implicit whole/part
     val name = "composition"
+  }
+
+  // An explicit aggregate member can be assembled after its root row is read.
+  case object AggregateComposition extends Kind {
+    val name = Composition.name
   }
 
   case object SuperAssociationKind extends Kind { // XXX See MAssociationKind
