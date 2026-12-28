@@ -1163,11 +1163,11 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       b += "label" -> s"$attr.label"
       if (_is_simple_entity_parent)
         b += "title" -> s"$attr.title"
+      if (_is_independent_composition_child && !is_update)
+        b ++= _composition_child_store_values.filter(x => Set("code", "alias", "slug")(x._1))
     }
     _select_attribute_name(names, "descriptiveAttributes", "descriptive_Attributes").foreach { attr =>
-      b += "headline" -> s"$attr.headline"
-      b += "summary" -> s"$attr.summary"
-      b += "description" -> s"$attr.description"
+      b ++= _descriptive_record_properties(attr)
     }
     _select_attribute_name(names, "contentAttributes", "content_Attributes").foreach { attr =>
       b += "content" -> s"$attr.content"
@@ -1279,6 +1279,95 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
     ).filter(x => names.contains(x._1))
   }
 
+  private def _is_independent_composition_child: Boolean =
+    _is_simple_entity_parent && is_entity_value && !is_view_projection && !is_query &&
+      clazz.directive.canonicalSchemaOwner.exists { owner =>
+        val pkg = owner.packageName.name
+        val scope = pkg.stripSuffix(".entity")
+        val name = if (pkg == "entity") owner.name else s"$scope.${owner.name}"
+        scala_context.declaredTypeRegistry.isIndependentCompositionChild(name)
+      }
+
+  private def _is_composition_child_media(p: Parameter, typename: String): Boolean =
+    _is_independent_composition_child &&
+      Set("mediaAttributes", "media_Attributes")(p.name.name) &&
+      p.toRawType.typeName.fullName == s"org.simplemodeling.model.value.$typename"
+
+  private val _descriptive_fields = Vector("headline", "summary", "description")
+  private val _additional_descriptive_fields = Vector("brief", "lead", "abstract", "remarks", "tooltip")
+
+  private def _descriptive_record_properties(attr: String): Vector[(String, String)] = {
+    val fields =
+      if (_is_independent_composition_child && !is_update) _descriptive_fields ++ _additional_descriptive_fields
+      else _descriptive_fields
+    fields.map { field =>
+      val member = if (field == "abstract") "`abstract`" else field
+      field -> s"$attr.$member"
+    }
+  }
+
+  private def _composition_child_media_names: Vector[(String, String)] =
+    Vector("images" -> "images", "audios" -> "audios", "videos" -> "videos", "attachments" -> "atathments")
+
+  private def _composition_child_store_values: Vector[(String, String)] =
+    if (!_is_independent_composition_child) Vector.empty
+    else {
+      val names = Vector("code" -> "nameAttributes.code", "alias" -> "nameAttributes.alias",
+        "slug" -> "nameAttributes.slug")
+      val media = ("url" -> "mediaAttributes.url") +: _composition_child_media_names.map { case (key, field) =>
+        key -> s"mediaAttributes.$field"
+      }
+      names ++ media
+    }
+
+  private def _composition_child_logical_store_fields: Vector[String] =
+    _composition_child_store_values.filterNot(x => x._1 == "alias" && !is_update).map { case (key, value) =>
+      val conversion = key match {
+        case "alias" => Some("(labels: cats.data.NonEmptyVector[org.goldenport.datatype.I18nLabel]) => labels.toVector.map(org.goldenport.convert.StringEncoder.encodeForStorage(_))")
+        case "images" | "audios" | "videos" | "attachments" =>
+          Some("(items: Vector[Any]) => items.map(item => _to_data_store_value(item).asInstanceOf[Record])")
+        case _ => None
+      }
+      val expr = conversion match {
+        case Some(f) if is_update => s"$value.fold(Update.Noop, item => Update.set(($f)(item)), Update.SetNull)"
+        case Some(f) => s"($f)($value)"
+        case None => value
+      }
+      val literal = EntityStoreMappingProjection.stringLiteral(key)
+      s"org.goldenport.record.Field($literal, org.goldenport.record.Field.Value.Single($expr))"
+    }
+
+  private def _composition_child_alias_fields: String =
+    if (_is_independent_composition_child && !is_update)
+      """ ++ nameAttributes.alias.toVector.map(labels => org.goldenport.record.Field("alias", org.goldenport.record.Field.Value.Single(labels.toVector.map(org.goldenport.convert.StringEncoder.encodeForStorage(_)))))"""
+    else ""
+
+  private def _composition_child_store_plans: Vector[EntityStoreMappingProjection.FieldPlan] = {
+    import EntityStoreMappingProjection.{FieldPlan, stringLiteral}
+    def _native_text_(key: String, classname: String, schema: String, print: String, read: String): FieldPlan = {
+      val datatype = s"org.goldenport.schema.DataType.Named(${stringLiteral(schema)})"
+      val encoder = s"io.circe.Encoder.encodeString.contramap[$classname]($print)"
+      val decoder = s"io.circe.Decoder.decodeString.emap(text => $read)"
+      val binding = s"EntityStoreFieldBinding.nativeScalar[$classname]($datatype, EntityStoreScalarRepresentation.Text, ${stringLiteral("framework:" + classname)})(using summon[scala.reflect.ClassTag[$classname]], $encoder, $decoder)"
+      FieldPlan(key, key, datatype, "org.goldenport.schema.Multiplicity.ZeroOne", binding)
+    }
+    def _array_(key: String, datatype: String, binding: String): FieldPlan =
+      FieldPlan(key, key, s"org.goldenport.schema.$datatype", "org.goldenport.schema.Multiplicity.ZeroMore",
+        s"EntityStoreFieldBinding.array(EntityStoreFieldBinding.$binding)")
+    if (!_is_independent_composition_child) Vector.empty
+    else Vector(
+      _native_text_("code", "org.goldenport.datatype.Identifier", "identifier", "_.value",
+        """summon[io.circe.Decoder[org.goldenport.datatype.Identifier]].decodeJson(io.circe.Json.fromString(text)).left.map(_.message)"""),
+      _array_("alias", "XString", "string"),
+      _native_text_("slug", "org.goldenport.datatype.Slug", "slug", "_.value",
+        """org.goldenport.datatype.Slug.create(text).toOption.toRight("Invalid Slug")"""),
+      _native_text_("url", "java.net.URL", "url", "_.toExternalForm",
+        """summon[org.goldenport.convert.ValueReader[java.net.URL]].readC(text).toOption.toRight("Invalid URL")""")
+    ) ++ _composition_child_media_names.map { case (key, _) =>
+      _array_(key, "XSemiStructuredData", "semiStructuredData")
+    }
+  }
+
   private def _logical_store_record_method: GenM[Unit] = {
     if (_has_declared_store_mapping) {
       val arrays = _logical_store_framework_arrays.map(_._1).toSet
@@ -1290,7 +1379,8 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
         case (key, value, _) =>
           s"org.goldenport.record.Field(${EntityStoreMappingProjection.stringLiteral(key)}, org.goldenport.record.Field.Value.Single($value))"
       }
-      val framework = _logical_store_framework_properties.filterNot(x => arrays.contains(x._1)).map { case (key, value, converter) =>
+      val typedkeys = _composition_child_store_values.map(_._1).toSet
+      val framework = _logical_store_framework_properties.filterNot(x => arrays.contains(x._1) || typedkeys(x._1)).map { case (key, value, converter) =>
         val converted = if (converter.isEmpty) { value } else { s"$converter($value)" }
         s"${EntityStoreMappingProjection.stringLiteral(key)} -> $converted"
       }
@@ -1299,13 +1389,13 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
         _ <- indent
         _ <- println("Record(Vector(")
         _ <- indent
-        _ <- FoldTraverseUtil.intercalateTraverseWithEnd_(ordinary ++ declaredframework, println(","), println())(print(_))
+        _ <- FoldTraverseUtil.intercalateTraverseWithEnd_(ordinary ++ declaredframework ++ _composition_child_logical_store_fields, println(","), println())(print(_))
         _ <- outdent
         _ <- if (framework.isEmpty) {
-          println("))")
+          println(s")${_composition_child_alias_fields})")
         } else {
           for {
-            _ <- println(") ++ Record.dataAuto(")
+            _ <- println(s")${_composition_child_alias_fields} ++ Record.dataAuto(")
             _ <- indent
             _ <- FoldTraverseUtil.intercalateTraverseWithEnd_(framework, println(","), println())(print(_))
             _ <- outdent
@@ -1398,13 +1488,44 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
         "org.goldenport.schema.Multiplicity.ZeroMore",
         s"EntityStoreFieldBinding.array(EntityStoreFieldBinding.application[$classname](${literal("framework:" + classname)})$captures)")
     }
-    val plans = EntityStoreMappingProjection.project(
-      (if (_has_required_shared_expiry) _logical_store_attributes.map(EntityStoreMappingProjection.refineSharedExpiry) else _logical_store_attributes),
+    val attributes = if (_has_required_shared_expiry)
+      _logical_store_attributes.map(EntityStoreMappingProjection.refineSharedExpiry)
+    else _logical_store_attributes
+    if (_is_simple_entity_parent) {
+      attributes.foreach { attribute =>
+        val logical = attribute.name.name
+        val storage = attribute.dbColumnName.getOrElse(logical)
+        EntityStoreMappingProjection.managedColumnCollision(logical, storage).foreach { column =>
+          RAISE.syntaxErrorFault(s"Entity store declaration ${clazz.className.name}: colliding framework field '$logical' (storage name '$storage', managed column '$column')")
+        }
+      }
+    }
+    val childplans = _composition_child_store_plans
+    val ordinaryplans = EntityStoreMappingProjection.project(
+      attributes,
       is_entity_value_create, is_update, schema_datatype_expr, scala_context
-    ) ++ frameworkarrays
+    )
+    val plans = ordinaryplans ++ frameworkarrays ++ childplans
+    val childkeys = childplans.map(_.logicalName)
+    def _column_key_(name: String): String =
+      name.flatMap { c =>
+        if (c.isUpper) s"_${c.toLower}"
+        else if (c == '-' || c == '.' || c == ' ') "_"
+        else c.toString
+      }.split("_+").filter(_.nonEmpty).mkString("_")
+    val childfields = (childkeys ++ Vector("label") ++ _descriptive_fields ++ _additional_descriptive_fields).toSet
+    val childcolumns = childfields.map(_column_key_)
+    if (childplans.nonEmpty) attributes.foreach { attribute =>
+      val storage = attribute.dbColumnName.getOrElse(attribute.name.name)
+      if (childcolumns(_column_key_(storage)) || childfields(storage.toLowerCase(java.util.Locale.ROOT)) ||
+        _record_input_keys(attribute).exists(childfields)) {
+        RAISE.syntaxErrorFault(s"Entity store declaration ${clazz.className.name}: field '${attribute.name.name}' collides with composition child framework columns")
+      }
+    }
     val frameworkkeys = _logical_store_framework_properties.map(_._1).filterNot(key => frameworkarrays.exists(_.logicalName == key))
-    if (frameworkkeys.distinct.size != frameworkkeys.size || plans.exists { plan =>
-      frameworkkeys.contains(plan.logicalName) || frameworkkeys.contains(plan.storageName)
+    val reservedkeys = frameworkkeys ++ childkeys
+    if (frameworkkeys.distinct.size != frameworkkeys.size || ordinaryplans.exists { plan =>
+      reservedkeys.contains(plan.logicalName) || reservedkeys.contains(plan.storageName)
     }) {
       RAISE.syntaxErrorFault(s"Entity store declaration ${clazz.className.name}: colliding framework field")
     }
@@ -1419,6 +1540,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
 
     for {
       _ <- _shared_expiry_readers
+      _ <- _composition_child_record_readers
       _ <- println("import io.circe.generic.auto.*")
       _ <- println("private given _declared_record_json_codec: io.circe.Codec[org.goldenport.record.Record] = io.circe.Codec.from(")
       _ <- indent
@@ -1448,10 +1570,50 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
     } yield ()
   }
 
+  private def _composition_child_record_readers: GenM[Unit] =
+    if (!_is_independent_composition_child) unit
+    else for {
+      _ <- println("""private def _composition_child_media_c(record: Record): Consequence[MediaAttributes] =""")
+      _ <- indent
+      _ <- println("""Vector("images", "audios", "videos", "attachments").foldLeft(Consequence.success(record)) { (result, key) =>""")
+      _ <- indent
+      _ <- println("""result.flatMap { value => value.getAny(key) match {""")
+      _ <- indent
+      _ <- println("""case Some(text: String) => new org.goldenport.record.io.RecordDecoder().jsonRecords(text).map(value.upsertSingle(key, _))""")
+      _ <- println("""case _ => Consequence.success(value)""")
+      _ <- outdent
+      _ <- println("""} }""")
+      _ <- outdent
+      _ <- println("""}.flatMap(MediaAttributes.fromRecordC)""")
+      _ <- outdent
+      _ <- if (!is_update) unit else for {
+        _ <- println("""private def _composition_child_update_c[A](record: Record, nested: Record, key: String, aliases: List[String], base: Update[A])(read: Record => Consequence[Option[A]]): Consequence[Update[A]] = {""")
+        _ <- indent
+        _ <- println("""val qualified = if (Set("name", "title")(key)) List(s"nameAttributes.$key", s"name_attributes.$key") else Nil""")
+        _ <- println("""val raw = (qualified ++ aliases).iterator.flatMap(record.getAny).toVector.headOption.orElse(nested.getAny(key))""")
+        _ <- println("""raw match {""")
+        _ <- indent
+        _ <- println("""case None | Some(_: Update.Noop.type) => Consequence.success(base)""")
+        _ <- println("""case Some(_: Update.SetNull.type) if key == "name" => Consequence.valueInvalid("The required name cannot be cleared")""")
+        _ <- println("""case Some(_: Update.SetNull.type) => Consequence.success(Update.setNull[A])""")
+        _ <- println("""case Some(Update.SetValue(value)) => read(Record(Vector(org.goldenport.record.Field(key, org.goldenport.record.Field.Value.Single(value))))).flatMap(Consequence.successOrPropertyNotFound(key, _)).map(Update.set(_))""")
+        _ <- println("""case Some(value) => read(Record(Vector(org.goldenport.record.Field(key, org.goldenport.record.Field.Value.Single(value))))).flatMap(Consequence.successOrPropertyNotFound(key, _)).map(Update.set(_))""")
+        _ <- outdent
+        _ <- println("""}""")
+        _ <- outdent
+        _ <- println("""}""")
+      } yield ()
+    } yield ()
+
   private def _declared_store_hooks(name: String, persistent: Boolean): GenM[Unit] = {
     for {
       _ <- println("  override def storeRowMapping: Option[EntityStoreRowMapping] = { Some(_store_row_mapping) }")
-      _ <- println(s"  override def toLogicalStoreRecord(e: $name): Consequence[Record] = { Consequence.success(e._logical_store_record) }")
+      _ <- if (_is_independent_composition_child && is_update) for {
+        _ <- println(s"  override def toLogicalStoreRecord(e: $name): Consequence[Record] =")
+        _ <- println("""    if (e.nameAttributes.name.isSetNull) Consequence.valueInvalid("The required name cannot be cleared")""")
+        _ <- println("    else Consequence.success(e._logical_store_record)")
+      } yield ()
+      else println(s"  override def toLogicalStoreRecord(e: $name): Consequence[Record] = { Consequence.success(e._logical_store_record) }")
       _ <- if (persistent) {
         for {
           _ <- println("  override def admitLogicalStoreRecord(r: Record): Consequence[Record] = { Consequence.success(r) }")
@@ -1492,9 +1654,7 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
         b += (("title", s"$attr.title", valuefn))
     }
     _select_attribute_name(names, "descriptiveAttributes", "descriptive_Attributes").foreach { attr =>
-      b += (("headline", s"$attr.headline", valuefn))
-      b += (("summary", s"$attr.summary", valuefn))
-      b += (("description", s"$attr.description", valuefn))
+      b ++= _descriptive_record_properties(attr).map { case (key, value) => (key, value, valuefn) }
     }
     _select_attribute_name(names, "contentAttributes", "content_Attributes").foreach { attr =>
       b += (("content", s"$attr.content", valuefn))
@@ -3272,13 +3432,21 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
     else if (_has_required_shared_expiry && !is_update && p.name.name == "resourceAttributes")
       print("_shared_resource_c(record).map(_.getOrElse(resourceAttributes.getOrElse(org.simplemodeling.model.value.ResourceAttributes())))")
     else if (_is_name_attributes_raw_parameter(p))
-      _build_param_or_var_name_attributes(p)
+      if (_is_independent_composition_child) _build_composition_child_names(p)
+      else _build_param_or_var_name_attributes(p)
     else if (_is_name_attributes_update_raw_parameter(p))
-      _build_param_or_var_name_attributes_update(p)
-    else if (_is_descriptive_attributes_raw_parameter(p))
-      _build_param_or_var_descriptive_attributes(p)
+      if (_is_independent_composition_child) _build_composition_child_update(p, ismedia = false)
+      else _build_param_or_var_name_attributes_update(p)
+    else if (_is_descriptive_attributes_raw_parameter(p)) {
+      if (_is_independent_composition_child) _build_composition_child_description(p)
+      else _build_param_or_var_descriptive_attributes(p)
+    }
     else if (_is_content_attributes_raw_parameter(p))
       _build_param_or_var_content_attributes(p)
+    else if (_is_composition_child_media(p, "MediaAttributes"))
+      _build_composition_child_media(p)
+    else if (_is_composition_child_media(p, "MediaAttributesUpdate"))
+      _build_composition_child_update(p, ismedia = true)
     else if (_is_simple_object_attribute_parameter(p))
       _build_param_or_var_simple_object_attribute(p)
     else if (_is_record_type(p.toRawType.typeName))
@@ -3489,6 +3657,80 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       _ <- println("}")
     } yield ()
 
+  private def _build_composition_child_names(p: Parameter): GenM[Unit] =
+    for {
+      _ <- println("(")
+      _ <- indent
+      _ <- println("_record_get_as_c[NameAttributes](record, ", input_keys_name(p.name.name), "),")
+      _ <- println("_record_get_as_c[Name](record, List(\"nameAttributes.name\", \"name_attributes.name\", \"name\")),")
+      _ <- println("_record_get_as_c[I18nTitle](record, List(\"nameAttributes.title\", \"name_attributes.title\") ++ ", _record_keys_for_derived_target("title"), "),")
+      _ <- println("NameAttributes.fromRecordC(record.filterFields(field => Set(\"label\", \"code\", \"alias\", \"slug\")(field.key)))")
+      _ <- outdent
+      _ <- println(").mapN { (nested, name, title, flat) =>")
+      _ <- indent
+      _ <- println("val base = nested.orElse(", p.name.name, ").getOrElse(flat)")
+      _ <- println("base.copy(name = if (nested.isDefined) base.name else name.getOrElse(base.name),")
+      _ <- println("  label = flat.label.orElse(base.label), title = title.orElse(base.title),")
+      _ <- println("  code = flat.code.orElse(base.code), alias = flat.alias.orElse(base.alias), slug = flat.slug.orElse(base.slug))")
+      _ <- outdent
+      _ <- print("}")
+    } yield ()
+
+  private def _build_composition_child_media(p: Parameter): GenM[Unit] =
+    for {
+      _ <- println("_record_get_as_c[MediaAttributes](record, ", input_keys_name(p.name.name), ").flatMap {")
+      _ <- indent
+      _ <- println("case Some(value) => Consequence.success(value)")
+      _ <- println("case None =>")
+      _ <- indent
+      _ <- println("val flat = record.filterFields(field => Set(\"url\", \"images\", \"audios\", \"videos\", \"attachments\")(field.key))")
+      _ <- println("if (flat.fields.isEmpty) Consequence.success(", p.name.name, ".getOrElse(MediaAttributes(None, Vector.empty, Vector.empty, Vector.empty, Vector.empty)))")
+      _ <- println("else _composition_child_media_c(flat)")
+      _ <- outdent
+      _ <- outdent
+      _ <- print("}")
+    } yield ()
+
+  private def _build_composition_child_update(p: Parameter, ismedia: Boolean): GenM[Unit] = {
+    val datatype = if (ismedia) "MediaAttributesUpdate" else "NameAttributesUpdate"
+    val fields =
+      if (ismedia) Vector("url" -> "url") ++ _composition_child_media_names
+      else Vector("name", "label", "title", "code", "alias", "slug").map(key => key -> key)
+    val keys = input_keys_name(p.name.name)
+    for {
+      _ <- println("{")
+      _ <- indent
+      _ <- println(s"val supplied = $keys.iterator.flatMap(record.getAny).toVector.headOption")
+      _ <- println(s"val base = supplied.collect { case value: $datatype => value }.orElse(${p.name.name}).getOrElse($datatype())")
+      _ <- println("val nested = supplied.collect { case value: Record => value }.getOrElse(Record.empty)")
+      _ <- println("supplied match {")
+      _ <- indent
+      _ <- println(s"""case Some(value) if !value.isInstanceOf[Record] && !value.isInstanceOf[$datatype] => Consequence.valueInvalid(value, org.goldenport.schema.XString)""")
+      _ <- println("case _ =>")
+      _ <- indent
+      _ <- println("for {")
+      _ <- indent
+      _ <- fields.traverse_ { case (key, field) =>
+        val read = if (ismedia) {
+          val expr = if (key == "url") s"_.$field" else s"value => Some(value.$field)"
+          s"_composition_child_media_c(input).map($expr)"
+        } else {
+          val expr = if (key == "name") "value => Some(value.name)" else s"_.$field"
+          s"NameAttributes.fromRecordC(input).map($expr)"
+        }
+        val flatkeys = if (key == "title" && !ismedia) _record_keys_for_derived_target(key) else s"""List("$key")"""
+        println(s"""$field <- _composition_child_update_c(record, nested, "$key", $flatkeys, base.$field)(input => $read)""")
+      }
+      _ <- outdent
+      _ <- println(s"} yield $datatype(${fields.map(_._2).mkString(", ")})")
+      _ <- outdent
+      _ <- outdent
+      _ <- println("}")
+      _ <- outdent
+      _ <- print("}")
+    } yield ()
+  }
+
   private def _build_param_or_var_name_attributes_update(p: Parameter): GenM[Unit] =
     for {
       _ <- println("(")
@@ -3523,6 +3765,32 @@ class Scala3ClassGeneratorExecutor[T <: SClassBase](
       _ <- outdent
       _ <- println("}")
     } yield ()
+
+  private def _build_composition_child_description(p: Parameter): GenM[Unit] = {
+    val fields = _descriptive_fields ++ _additional_descriptive_fields
+    val keys = fields.map(EntityStoreMappingProjection.stringLiteral).mkString(", ")
+    for {
+      _ <- println("(")
+      _ <- indent
+      _ <- println("_record_get_as_c[DescriptiveAttributes](record, ", input_keys_name(p.name.name), "),")
+      _ <- println(s"summon[org.goldenport.convert.ValueReader[DescriptiveAttributes]].readC(record.filterFields(field => Set($keys)(field.key)))")
+      _ <- outdent
+      _ <- println(").mapN { (nested, flat) =>")
+      _ <- indent
+      _ <- println("val base = nested.orElse(", p.name.name, ").getOrElse(DescriptiveAttributes.empty)")
+      _ <- println("base.copy(")
+      _ <- indent
+      _ <- intercalateTraverse_(fields, println(",")) { field =>
+        val member = if (field == "abstract") "`abstract`" else field
+        print(s"$member = flat.$member.orElse(base.$member)")
+      }
+      _ <- println()
+      _ <- outdent
+      _ <- println(")")
+      _ <- outdent
+      _ <- print("}")
+    } yield ()
+  }
 
   private def _build_param_or_var_descriptive_attributes(p: Parameter): GenM[Unit] =
     for {

@@ -255,6 +255,66 @@ final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers w
       update should include("Update.SetNull")
       update should include("Update.SetValue(_to_data_store_value(value))")
     }
+
+    "reject canonical managed columns claimed by ordinary logical names or SQL aliases" in {
+      Given("SimpleEntity declarations that claim managed lifecycle, identity, security or revision columns")
+      val parent = Some(MObjectRef.create("org.simplemodeling.model.SimpleEntity"))
+      val instant = MObjectAttributeType(MObjectRef.create("java.time.Instant"))
+      val aliases = Vector("Created-At" -> "created_at", "updated_at" -> "updated_at",
+        "OWNER_id" -> "owner_id", "shortid" -> "short_id", "cncfRevision" -> "cncf_revision",
+        "Permission" -> "permission", "cncfOwnerReferenceV1" -> "cncf_owner_reference_v1",
+        "ID" -> "id")
+      val candidates = Vector(
+        _attribute("created_at", instant, MOne) -> "created_at",
+        _attribute("updated_at", instant, MZeroOne) -> "updated_at"
+      ) ++ aliases.map { case (alias, canonical) =>
+        _attribute("businessTime", instant, MOne).copy(column = Some(
+          Column("businessTime", datatype = XString, multiplicity = org.goldenport.record.v2.MOne,
+            sql = SqlColumn(name = alias, datatype = None)))) -> canonical
+      }
+      When("the real entity family generation checks those declarations")
+      val failures = candidates.map { case (attribute, canonical) =>
+        intercept[Exception] { _family(_entity(List(attribute)).copy(base = parent)) } -> canonical
+      }
+      Then("the diagnostic identifies the managed column")
+      failures.foreach { case (failure, canonical) =>
+        failure.getMessage should include(s"managed column '$canonical'")
+      }
+    }
+
+    "retain the SimpleEntity identity binding at its canonical storage name" in {
+      Given("the existing entity identity and a declaration that tries to move it to another column")
+      val parent = Some(MObjectRef.create("org.simplemodeling.model.SimpleEntity"))
+      val identity = _attribute("id", MAttributeType.create("entityid"), MOne)
+      val moved = identity.copy(column = Some(
+        Column("id", datatype = XString, multiplicity = org.goldenport.record.v2.MOne,
+          sql = SqlColumn(name = "proposal_key", datatype = None))))
+
+      When("both entity variants are submitted to the family generator")
+      val source = _source(_family(_entity(List(identity)).copy(base = parent)), "/entity/Proposal.scala")
+      val failure = intercept[Exception] { _family(_entity(List(moved)).copy(base = parent)) }
+
+      Then("the canonical identity stays mapped and the conflicting override identifies both names")
+      _field(source, "id") should include("""EntityStoreField("id", "id",""")
+      failure.getMessage should include("storage name 'proposal_key', managed column 'id'")
+    }
+
+    "preserve business timestamps and the required shared expiry refinement" in {
+      Given("two business timestamps and the existing SimpleEntity expiry refinement")
+      val instant = MObjectAttributeType(MObjectRef.create("java.time.Instant"))
+      val entity = _entity(List(
+        _attribute("scheduled_at", instant, MZeroOne),
+        _attribute("notificationCreatedAt", instant, MOne),
+        _attribute("expiresAt", instant, MOne)
+      )).copy(base = Some(MObjectRef.create("org.simplemodeling.model.SimpleEntity")))
+      When("the persistent entity is generated")
+      val source = _source(_family(entity), "/entity/Proposal.scala")
+      Then("all timestamps retain their Instant bindings and expiry retains its shared column")
+      Vector("scheduled_at", "notificationCreatedAt", "expiresAt").foreach { name =>
+        _field(source, name) should include("nativeScalar[java.time.Instant]")
+      }
+      _field(source, "expiresAt") should include("\"expires_at\"")
+    }
   }
 
   "E6 Unsupported declarations fail with field context" must afterWord(
@@ -864,15 +924,46 @@ final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers w
       Then("the ordinary relations and required aggregate member retain their row declarations")
       retained.foreach(member => _field(compatsource, member.name) should include("EntityStoreFieldBinding.application"))
 
+      Given("business aliases that collide with the child framework fields")
+      val collisions = Vector(
+        Column("note", datatype = XString, multiplicity = org.goldenport.record.v2.MOne,
+          sql = SqlColumn(name = "Code", datatype = None)),
+        Column("note", datatype = XString, multiplicity = org.goldenport.record.v2.MOne,
+          sql = SqlColumn(name = "CODE", datatype = None)),
+        Column("note", datatype = XString, multiplicity = org.goldenport.record.v2.MOne,
+          sql = SqlColumn(name = "BRIEF", datatype = None)),
+        Column("note", datatype = XString, multiplicity = org.goldenport.record.v2.MOne, aliases = List("alias")))
+      When("the same composed child is generated with each alias")
+      val failures = collisions.map { column =>
+        val candidate = child.copy(attributes = child.attributes.map(_.copy(column = Some(column))))
+        intercept[Exception] { generator.generate(candidate).take }
+      }
+      Then("the generator diagnoses the collision before producing a row mapping")
+      failures.foreach(_.getMessage should include("collides with composition child framework columns"))
+
+      Given("a distinct storage name with an internal separator")
+      val distinct = child.copy(attributes = child.attributes.map(_.copy(column = Some(
+        Column("note", datatype = XString, multiplicity = org.goldenport.record.v2.MOne,
+          sql = SqlColumn(name = "co_de", datatype = None))))))
+      When("the composed child is generated with the distinct column")
+      val distinctsource = generator.generate(distinct).take.slots.find(_.path.endsWith("/entity/Snapshot.scala")).get.content
+      Then("the column keeps its own storage mapping")
+      _field(distinctsource, "note") should include("""EntityStoreField("note", "co_de",""")
+
       if (!GeneratedRuntimeSpecification.isConfigured && !java.lang.Boolean.getBoolean("textus.sm.generated-runtime.required"))
         cancel("Composition source checks passed; Scala 3 runtime classpaths were not selected")
       locally {
         When("the generated root and child are compiled and exercised through the persistence APIs")
         val probe = GeneratedRuntimeSpecification.compile(products, """
           |import java.time.Instant
+          |import cats.data.NonEmptyVector
           |import org.goldenport.cncf.entity.EntityPersistent
+          |import org.goldenport.cncf.entity.EntityPersistentUpdate
+          |import org.goldenport.datatype.{I18nBrief, I18nDescription, I18nLabel, I18nSummary, Identifier, ObjectId, Slug}
           |import org.goldenport.record.Record
           |import org.simplemodeling.model.datatype.EntityId
+          |import org.simplemodeling.model.directive.Update
+          |import org.simplemodeling.model.value.*
           |import org.example.proposal.entity.Snapshot
           |import org.example.proposal.entity.aggregate.Proposal
           |object GeneratedCompositionProbe {
@@ -880,7 +971,24 @@ final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers w
           |    val rootId = EntityId.restore("test", "composition", Proposal.collectionId, Instant.EPOCH, "root").TAKE
           |    val childId = EntityId.restore("test", "composition", Snapshot.collectionId, Instant.EPOCH, "child").TAKE
           |    val root = Proposal.createC(Record.dataAuto("id" -> rootId, "labels" -> Vector("first", "second"))).TAKE
-          |    val child = Snapshot.createC(Record.dataAuto("id" -> childId, "note" -> "child row")).TAKE
+          |    val initial = Snapshot.createC(Record.dataAuto("id" -> childId, "note" -> "child row")).TAKE
+          |    val names = initial.nameAttributes.copy(label = Some(I18nLabel("Snapshot")),
+          |      code = Some(Identifier("ReviewCode")), alias = Some(NonEmptyVector.of(I18nLabel("One"), I18nLabel("Two"))),
+          |      slug = Some(Slug.create("snapshot").TAKE))
+          |    val content = initial.contentAttributes.copy(charset = Some(java.nio.charset.StandardCharsets.UTF_8))
+          |    val description = org.goldenport.value.DescriptiveAttributes(
+          |      headline = Some(I18nBrief("Headline")), brief = Some(I18nBrief("Brief")),
+          |      summary = Some(I18nSummary("Summary")), description = Some(I18nDescription("Description")),
+          |      lead = Some(I18nSummary("Lead")), `abstract` = Some(I18nSummary("Abstract")),
+          |      remarks = Some(I18nSummary("Remarks")), tooltip = Some(I18nLabel("Tooltip")))
+          |    val url = Some(java.net.URI.create("https://example.invalid/snapshot").toURL)
+          |    val leafmedia = MediaAttributes(url, Vector.empty, Vector.empty, Vector.empty, Vector.empty)
+          |    val leaf = SimpleObjectContent(names, description, content, initial.lifecycleAttributes,
+          |      initial.publicationAttributes, initial.securityAttributes, initial.resourceAttributes, initial.auditAttributes,
+          |      leafmedia, initial.contextualAttribute)
+          |    val media = leafmedia.copy(images = Vector(Image(ObjectId(Identifier("asset")), leaf)))
+          |    val child = initial.copy(nameAttributes = names, descriptiveAttributes = description,
+          |      contentAttributes = content, mediaAttributes = media)
           |    val assembled = Proposal.attach_member(root, "snapshots", Vector(child)).TAKE
           |    val persistent = summon[EntityPersistent[Proposal]]
           |    val logical = persistent.toLogicalStoreRecord(assembled).TAKE
@@ -889,18 +997,54 @@ final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers w
           |    val childPersistent = summon[EntityPersistent[Snapshot]]
           |    val childRow = childPersistent.toStoreRecordC(Snapshot.collectionId, child).TAKE
           |    val restoredChild = childPersistent.fromStoreRecordC(Snapshot.collectionId, childRow).TAKE
+          |    val missingDescription = Set("brief", "lead", "abstract", "remarks", "tooltip")
+          |    val legacyRow = childRow.removeKeys(missingDescription ++ Set("code", "alias", "slug"))
+          |    val legacyDescription = description.copy(brief = None, lead = None, `abstract` = None, remarks = None, tooltip = None)
+          |    val legacy = childPersistent.fromStoreRecord(child.toDataStore()).TAKE
+          |    val legacyWithoutDescription = childPersistent.fromStoreRecord(child.toDataStore().removeKeys(missingDescription)).TAKE
+          |    val legacyDeclared = childPersistent.fromStoreRecordC(Snapshot.collectionId, legacyRow).TAKE
+          |    val update = org.example.proposal.entity.update.Snapshot
+          |    val changes = update.createC(Record.dataAuto("slug" -> Update.set("renamed"), "alias" -> Update.setNull,
+          |      "mediaAttributes" -> Record.dataAuto("url" -> "https://example.invalid/changed"))).TAKE
+          |    val malformedUpdate = update.createC(Record.dataAuto("mediaAttributes" -> Record.dataAuto("url" -> "not-a-url")))
+          |    val nullPayload = update.createC(Record.dataAuto("nameAttributes" -> Record.dataAuto("slug" -> Update.set(null))))
+          |    val nameClear = update.createC(Record.dataAuto("name" -> Update.setNull))
+          |    val invalidTyped = changes.copy(nameAttributes = changes.nameAttributes.copy(name = Update.setNull))
+          |    val typedNameClear = summon[EntityPersistentUpdate[org.example.proposal.entity.update.Snapshot]]
+          |      .toStoreChangesRecordC(Snapshot.collectionId, invalidTyped)
+          |    val aggregateChild = org.example.proposal.entity.aggregate.Snapshot.create_from_record(restoredChild.toRecord()).TAKE
+          |    val reconstructed = Proposal.attach_member(restored, "snapshots", Vector(aggregateChild)).TAKE.snapshots.head
+          |    val malformed = Vector("slug" -> "", "contentCharset" -> "not-a-charset", "url" -> "not-a-url")
+          |    val rejected = malformed.forall { case (key, value) =>
+          |      !childPersistent.fromStoreRecordC(Snapshot.collectionId, childRow.upsertSingle(key, value)).isSuccess
+          |    }
+          |    val badBrief = Record.dataAuto("invalid" -> Vector("not an internationalized string"))
+          |    val rejectedBrief = !childPersistent.fromStoreRecordC(Snapshot.collectionId, childRow.upsertSingle("brief", badBrief)).isSuccess
           |    assembled.snapshots.map(_.id) == Vector(childId) &&
           |      assembled.toRecord().getAny("snapshots").nonEmpty &&
           |      logical.getAny("snapshots").isEmpty && row.getAny("snapshots").isEmpty &&
           |      assembled.toDataStore().getAny("snapshots").isEmpty &&
           |      restored.id == rootId && restored.labels == Vector("first", "second") && restored.snapshots.isEmpty &&
-          |      restoredChild.id == childId && restoredChild.note == "child row"
+          |      restoredChild.id == childId && restoredChild.note == "child row" &&
+          |      restoredChild.nameAttributes == names && restoredChild.mediaAttributes == media &&
+          |      restoredChild.descriptiveAttributes.equals(description) &&
+          |      legacy.descriptiveAttributes.equals(description) &&
+          |      legacyWithoutDescription.descriptiveAttributes.equals(legacyDescription) &&
+          |      legacyDeclared.descriptiveAttributes.equals(legacyDescription) &&
+          |      legacy.mediaAttributes == media && legacyDeclared.mediaAttributes == media &&
+          |      legacy.nameAttributes.slug.isEmpty && legacyDeclared.nameAttributes.slug.isEmpty &&
+          |      changes.nameAttributes.slug == Update.set(Slug.create("renamed").TAKE) &&
+          |      changes.nameAttributes.alias.isSetNull && changes.nameAttributes.code.isNoop &&
+          |      changes.mediaAttributes.url.isSet && changes.mediaAttributes.images.isNoop && !malformedUpdate.isSuccess &&
+          |      !nullPayload.isSuccess && !nameClear.isSuccess && !typedNameClear.isSuccess &&
+          |      reconstructed.nameAttributes == names && reconstructed.mediaAttributes == media &&
+          |      reconstructed.descriptiveAttributes.equals(description) && rejected && rejectedBrief
           |  }
           |}
           |""".stripMargin, "GeneratedCompositionProbe")
         try {
           val restored = probe.invoke("check", Array.empty[Class[_]], Array.empty[AnyRef])
-          Then("assembly retains child identity and each row can be restored independently")
+          Then("independent rows and aggregate reconstruction preserve typed child attributes and reject malformed values")
           restored shouldBe true
         } finally probe.close()
       }

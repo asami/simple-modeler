@@ -9,7 +9,8 @@ import model._
  * Explicit declaration projection into the accepted CNCF persistence ABI.
  *
  * @since   Oct.  5, 2026
- * @version Oct. 31, 2026
+ *  version Oct. 31, 2026
+ * @version Dec. 28, 2026
  * @author  ASAMI, Tomoharu
  */
 object EntityStoreMappingProjection {
@@ -54,6 +55,22 @@ object EntityStoreMappingProjection {
     if (attribute.isRequiredSharedExpiry)
       attribute.copy(dbColumnName = Some(attribute.dbColumnName.getOrElse("expires_at")))
     else attribute
+
+  // Mirror CNCF's SimpleEntity target columns and separately managed physical security columns.
+  private val _managed_columns = Set(
+    "id", "short_id", "created_at", "updated_at", "created_by", "updated_by",
+    "aliveness", "post_status", "deleted_at", "deleted_by", "owner_id", "group_id",
+    "privilege_id", "tenant_id", "organization_id", "publish_at", "public_at",
+    "published_by", "trace_id", "correlation_id", "cncf_revision", "permission",
+    "cncf_owner_reference_v1"
+  ).map(column => _managed_name(column) -> column).toMap
+
+  private def _managed_name(name: String): String =
+    name.filter(_.isLetterOrDigit).toLowerCase(java.util.Locale.ROOT)
+
+  def managedColumnCollision(logicalName: String, storageName: String): Option[String] =
+    if (logicalName == "id" && storageName == "id") None
+    else _managed_columns.get(_managed_name(logicalName)).orElse(_managed_columns.get(_managed_name(storageName)))
 
   def stringLiteral(value: String): String = {
     "\"" + value.flatMap {

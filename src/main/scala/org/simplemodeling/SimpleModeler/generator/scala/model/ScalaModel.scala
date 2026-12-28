@@ -171,6 +171,23 @@ object ScalaModel {
     def containsQualifiedObject(qualifiedName: String): Boolean =
       _object_by_qualified_name.contains(qualifiedName)
 
+    private lazy val _independent_composition_children = _object_by_qualified_name.valuesIterator
+      .collect { case entity: MEntity => entity }
+      .flatMap { entity =>
+        entity.associations.iterator.filter { association =>
+          association.kind == MAssociation.AggregateComposition && !association.multiplicity.isRequired
+        }.flatMap { association =>
+          val ref = association.objectRef
+          val pkg = if (ref.packageName.isEmpty) entity.packageName else ref.packageName
+          _resolve_by_qualified_name(pkg, ref.objectName)
+            .orElse(if (ref.packageName.isEmpty) _resolve_short_name(ref.objectName) else None)
+            .collect { case child: MEntity => child.qualifiedName }
+        }
+      }.toSet
+
+    def isIndependentCompositionChild(qualifiedName: String): Boolean =
+      _independent_composition_children(qualifiedName)
+
     def resolveObject(ref: MObjectRef, scope: MObject): Option[MObject] =
       _resolve_by_qualified_name(scope.packageName, ref.objectName).
         orElse(_resolve_by_qualified_name(ref.packageName, ref.objectName)).

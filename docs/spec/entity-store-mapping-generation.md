@@ -92,6 +92,17 @@ record and physical store projection. Required members retain their existing
 mapping until the assembler can construct the root with those members.
 Ordinary declared value fields and collections remain part of the root row.
 
+Independently persisted SimpleEntity composition children retain the existing
+flat presentation columns, with optional `code`, `alias` and `slug` alongside
+the existing `name`, `label`, `title`, `url` and media columns. The child also
+stores all eight descriptive values as flat columns: `headline`, `brief`,
+`summary`, `description`, `lead`, `abstract`, `remarks` and `tooltip`.
+Alias and media arrays keep their order. On read, the generated child uses the
+Model's typed restoration of name, description and recursive media values.
+Missing legacy values remain absent, and malformed present values fail decoding. The generated aggregate
+record conversion must preserve those same child attributes. Lifecycle,
+security, revision and ContentBody remain with their existing owners.
+
 ## R2: Explicit bindings and compatible domains
 
 Each `EntityStoreField` contains both names, a canonical Core `ValueDomain`
@@ -159,6 +170,14 @@ existing selected flattened framework properties form `physicalFields` and
 retain their established conversions; the whitelist is not inferred from
 incoming keys. Ordinary fields cannot collide by logical or storage name with
 those framework keys. Duplicate framework keys and collisions fail generation.
+For SimpleEntity families, ordinary logical names and explicit SQL column
+aliases also cannot claim a canonical CNCF managed column. The comparison
+follows the runtime's managed-name normalization (letters and digits,
+case-insensitive), so `createdAt` and `created_at` designate the same
+managed column. This includes CNCF's separate `permission` and
+`cncf_owner_reference_v1` columns.
+The identity slot may map `id` to `id` only. The existing shared expiry
+refinement retains its established contract.
 The whitelist excludes the outer securityAttributes/auditAttributes objects and
 ordinary payload fields. Persistent permission projection and Update's selected
 owner/marker conversion retain the existing family-specific behavior.
