@@ -117,8 +117,14 @@ projection, with no codec registry, reflection-based inference or payload guess.
 | Supported native text type, including Core Name | Existing canonical schema datatype, including `DataType.Named("name")` | `nativeScalar[A](datatype, Text, identity)` |
 | Boolean | `XBoolean` | `nativeScalar[A](datatype, Boolean, identity)` |
 | Byte/Int, Short, Long, Float, Double, BigInt, BigDecimal | `XInt`, `XShort`, `XLong`, `XFloat`, `XDouble`, `XInteger`, `XDecimal`, respectively | `nativeScalar[A](datatype, Number, identity)` |
+| Declared nominal String datatype on a column declared as TEXT/CLOB | `XString` | `nativeScalar[A](XString, Text, identity)` |
 | Declared application class | `DataType.Named(fullClassName)` | `application[A](identity)` |
 | Supported ordered collection | Child datatype | Recursive `array(childBinding)` |
+
+A nominal String datatype with an explicit TEXT/CLOB column declaration stores
+the scalar as plain text. The generated scalar codec retains the nominal type
+at the logical boundary. Without a TEXT/CLOB declaration the existing
+application mapping applies.
 
 Native and application bindings emit identity `declared:<fullClassName>` and
 explicit `summon[scala.reflect.ClassTag[A]]`, `summon[io.circe.Encoder[A]]` and

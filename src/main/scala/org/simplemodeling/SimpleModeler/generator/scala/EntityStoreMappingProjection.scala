@@ -2,7 +2,7 @@ package org.simplemodeling.SimpleModeler.generator.scala
 
 import org.goldenport.RAISE
 import org.goldenport.record.v2._
-import org.simplemodeling.model.{MBuiltinStructuredDataType, MPowertype, MRange, MRanges}
+import org.simplemodeling.model.{MBuiltinStructuredDataType, MNominalDataType, MPowertype, MRange, MRanges}
 import model._
 
 /*
@@ -185,6 +185,10 @@ object EntityStoreMappingProjection {
       case plain: TypeName.Plain => {
         context.resolveDeclaredType(plain.fullName, plain.packageName.name) match {
           case Some(powertype: MPowertype) => { _powertype_binding(attribute, plain, powertype) }
+          case Some(nominal: MNominalDataType)
+              if nominal.datatype == XString && attribute.dbColumnType.contains("CLOB") => {
+            _native_binding(plain.fullName, _schema_prefix + "XString", "Text")
+          }
           case _ => {
             val classname = plain.fullName
             (_schema_prefix + "DataType.Named(" + stringLiteral(classname) + ")",

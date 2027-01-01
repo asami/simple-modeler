@@ -4,7 +4,7 @@ import org.scalatest.GivenWhenThen
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.goldenport.values.Designation
-import org.goldenport.record.v2.{Column, SqlColumn, XString}
+import org.goldenport.record.v2.{Column, SqlColumn, XInt, XString}
 import org.smartdox.Description
 import org.simplemodeling.model._
 import org.simplemodeling.model.domain.{MDomainResource, MDomainValue}
@@ -408,6 +408,49 @@ final class EntityStoreMappingGenerationSpec extends AnyWordSpec with Matchers w
       } else { parameter }
     }
     ast.copy(core = ast.core.copy(parameterSequence = ParameterSequence(parameters)))
+  }
+
+  "Declared nominal String datatypes" should {
+    "retain physical plain text in every persistence family" in {
+      Given("a declared nominal String datatype on required and optional entity fields")
+      val datatype = MNominalDataType(
+        Description.name("StoredText"), MPackageRef("org.example.proposal.datatype"), XString, Nil
+      )
+      val numbertype = MNominalDataType(
+        Description.name("StoredNumber"), MPackageRef("org.example.proposal.datatype"), XInt, Nil
+      )
+      val attrtype = MObjectAttributeType(MObjectRef.create(datatype.qualifiedName))
+      val attrnumbertype = MObjectAttributeType(MObjectRef.create(numbertype.qualifiedName))
+      val column = Column("stored_text", datatype = XString,
+        sql = SqlColumn(name = "stored_text", datatype = Some(org.goldenport.record.sql.CLOB())))
+      val proposal = _entity(List(
+        _attribute("requiredText", attrtype, MOne).copy(column = Some(column)),
+        _attribute("optionalText", attrtype, MZeroOne).copy(column = Some(
+          column.copy(sql = SqlColumn(name = "optional_text", datatype = column.sql.datatype)))),
+        _attribute("applicationText", attrtype, MOne),
+        _attribute("varcharText", attrtype, MOne).copy(column = Some(
+          column.copy(sql = SqlColumn(name = "varchar_text",
+            datatype = Some(org.goldenport.record.sql.VARCHAR(80)))))),
+        _attribute("clobNumber", attrnumbertype, MOne).copy(column = Some(
+          column.copy(sql = SqlColumn(name = "clob_number", datatype = column.sql.datatype))))
+      ))
+
+      When("the persistent, create and update products are generated")
+      val products = _family(proposal, Vector(datatype, numbertype))
+
+      Then("each field keeps its nominal codec and maps to an SQL text value")
+      _persistent_products(products).foreach { source =>
+        Vector("requiredText", "optionalText").foreach { name =>
+          val field = _field(source, name)
+          field should include("ValueDomain(org.goldenport.schema.XString,")
+          field should include(s"nativeScalar[${datatype.qualifiedName}](org.goldenport.schema.XString, EntityStoreScalarRepresentation.Text")
+        }
+        _field(source, "applicationText") should include(s"application[${datatype.qualifiedName}]")
+        _field(source, "varcharText") should include(s"application[${datatype.qualifiedName}]")
+        _field(source, "clobNumber") should include(s"application[${numbertype.qualifiedName}]")
+        _field(source, "optionalText") should include("Multiplicity.ZeroOne")
+      }
+    }
   }
 
   private def _generate_ast(ast: SCaseClass, context: ScalaModel.Context): String = {
